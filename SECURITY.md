@@ -73,14 +73,13 @@ publishes from them:
 - the generic Kubernetes manifests and policies under `contrib/kubernetes`;
 - container images released by the project, including how they are built
   and configured;
-- qrab's changes to bundled third-party code, such as its noVNC audio patch.
+- qrab's changes to bundled third-party code.
 
 Out of scope, and best reported to the upstream project:
 
 - **QEMU** itself, including the QEMU binary in qrab's runtime image, unless
   the problem comes from how qrab configures or launches it. Report QEMU bugs
   through the [QEMU security process](https://www.qemu.org/contribute/security-process/).
-- **noVNC** upstream code, as opposed to qrab's patch to it.
 - Other upstream software qrab uses: Kubernetes, the CNI, CSI drivers, SPIRE,
   swtpm, OVMF/EDK II, your OIDC provider, and the Rust crates qrab depends
   on.
