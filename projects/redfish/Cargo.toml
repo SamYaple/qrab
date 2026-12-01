@@ -5,3 +5,33 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+
+[[bin]]
+name = "qrab-redfish"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "net", "time", "sync", "io-util"] }
+qrab-manager = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
+# The account command's password prompt turns terminal echo off.
+rustix = { workspace = true, features = ["termios"] }
+base64 = "0.22"
+argon2 = "0.5"
+getrandom = "0.4"
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+qapi-protocol = { workspace = true }
+
+# cargo-machete matches dependencies by package name; these are used
+# through their library names (qrab-manager as `manager`).
+[package.metadata.cargo-machete]
+ignored = [
+    "qrab-manager",
+]
