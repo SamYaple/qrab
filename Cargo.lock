@@ -282,9 +282,9 @@ version = "0.1.0"
 
 [[package]]
 name = "qrab-qapi"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01de796be7a6921c8bb1594ab78efbf727da524153772e4160295096fe6c6fce"
+checksum = "79829b7863b25b7d2e6dc78f8482040dc300b67d0dc7a8be372967de11eef44e"
 dependencies = [
  "qrab-qapi-core",
  "qrab-qapi-macros",

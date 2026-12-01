@@ -35,7 +35,7 @@ sha2 = { version = "0.10", default-features = false }
 # The QAPI crates: the qrab-qapi* packages from crates.io, under their old
 # dependency names.
 qapi.package = "qrab-qapi"
-qapi.version = "0.1.1"
+qapi.version = "0.2.0"
 qapi-protocol.package = "qrab-qapi-protocol"
 qapi-protocol.version = "0.2.1"
 # The workspace's own crates. They are not published, so they need no version.
