@@ -1,12 +1,22 @@
 # One qrab VM without Kubernetes, from the manager image. See
 # docs/standalone.md. Works with `podman-compose` and `docker compose`.
+# The Redfish service comes from the same image.
 #
 # Copy this directory, put the settings in a `.env` file beside it (from
 # env.example) and run `podman-compose up -d` (or `docker compose up -d`).
+# Make the account file first ("Accounts" in docs/standalone.md).
 #
 # - manager runs QEMU and swtpm with no network at all (the VM has no NIC) and
 #   serves its control socket on the shared `control` volume.
+# - redfish reaches the VM only through that socket. Its plain HTTP
+#   listeners must bind loopback (it refuses anything else), so it uses the
+#   host's network namespace and listens on the host's 127.0.0.1. Put a TLS
+#   reverse proxy in front of it for access from other machines.
+# - redfish checks every name and password against the account file, which
+#   holds only an Argon2id hash of each password.
 # - init gives the two volumes to the image's user (UID/GID 10001) and exits.
+# - accounts copies the account file into a volume of its own, which only
+#   redfish mounts and only the image's user can read, and exits.
 
 name: qrab
 
@@ -35,6 +45,23 @@ services:
     volumes:
       - state:/var/lib/qrab
       - control:/run/qrab-control
+
+  accounts:
+    image: *image
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-c"]
+    # Root reads the file whatever its owner and mode on the host; the copy
+    # belongs to the image's user and nobody else may read it.
+    command:
+      - >-
+        test -f /run/qrab-accounts/accounts.json
+        || { echo 'No account file: see "Accounts" in docs/standalone.md.' >&2; exit 1; };
+        chown 10001:10001 /var/lib/qrab-accounts && chmod 0700 /var/lib/qrab-accounts
+        && install -o 10001 -g 10001 -m 0400 /run/qrab-accounts/accounts.json /var/lib/qrab-accounts/accounts.json
+    volumes:
+      - ${QRAB_ACCOUNTS_FILE:-./accounts.json}:/run/qrab-accounts/accounts.json:ro,z
+      - accounts:/var/lib/qrab-accounts
 
   manager:
     <<: *hardening
@@ -72,9 +99,37 @@ services:
       init:
         condition: service_completed_successfully
 
+  redfish:
+    <<: *hardening
+    image: *image
+    network_mode: host
+    entrypoint: ["qrab-redfish"]
+    command: ["--socket", "/run/qrab-control/manager/control.sock"]
+    environment:
+      REDFISH_LISTEN: 127.0.0.1:${QRAB_REDFISH_PORT:-8081}
+      REDFISH_METRICS_LISTEN: 127.0.0.1:${QRAB_REDFISH_METRICS_PORT:-9181}
+      # The accounts, as the accounts service copied them.
+      REDFISH_LOCAL_ACCOUNTS_FILE: /var/lib/qrab-accounts/accounts.json
+      REDFISH_PUBLIC_DISCOVERY: ${QRAB_REDFISH_PUBLIC_DISCOVERY:-false}
+      QRAB_RESOURCE_SCOPE: container
+    volumes:
+      - control:/run/qrab-control
+      - accounts:/var/lib/qrab-accounts:ro
+    healthcheck:
+      test: ["CMD", "qrab-redfish", "probe-ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      accounts:
+        condition: service_completed_successfully
+
 volumes:
   # The VM's persistent state: UEFI variables, the swtpm TPM and the state
   # lease. Removing it gives the VM a new TPM identity.
   state:
   # The manager's control socket, reached only by the services that mount it.
   control:
+  # Redfish's copy of the account file.
+  accounts:

@@ -3,6 +3,8 @@
 `contrib/standalone` runs one qrab VM with podman or Docker and no
 Kubernetes cluster. The manager supervises QEMU and swtpm, and the VM boots
 through UEFI with a persistent TPM 2.0, the demo guest by default.
+Redfish, from the manager image too, serves the VM's management API behind
+the names and passwords of local accounts.
 It is a small subset of qrab;
 [What standalone supports](#what-standalone-supports) lists what is left out.
 
@@ -18,15 +20,27 @@ It is a small subset of qrab;
 | Service | Runs | Network | Mounts |
 | --- | --- | --- | --- |
 | `init` | `chown` of the two volumes to UID/GID 10001, then exits | none | `state`, `control` |
+| `accounts` | A copy of the account file into the `accounts` volume, readable by UID 10001 alone, then exits | none | the account file (read-only), `accounts` |
 | `manager` | `qrab-manager run --config /etc/qrab/vm.json`: QEMU, swtpm, status and the control socket | none | `vm.json` (read-only), `state` at `/var/lib/qrab`, `control` at `/run/qrab-control`, tmpfs `/run/qrab` and `/tmp` |
+| `redfish` | `qrab-redfish --socket /run/qrab-control/manager/control.sock` on `127.0.0.1:8081`, checking passwords against the account file | host | `control`, `accounts` (read-only) |
 
 The manager has no network: the VM has no NIC and the manager opens no TCP
 listener. QMP, VNC and the swtpm sockets stay in the manager's private
 `/run/qrab`. The manager's control socket, on the `control` volume, is the
 only way in ([Managing the VM](#managing-the-vm)).
+Redfish sees only the control socket.
+Redfish's plain HTTP listeners must bind a loopback address (it refuses to
+start otherwise), so it shares the host's network namespace and listens on
+the host's `127.0.0.1`.
+That namespace is the host's whole network, not only its loopback: a
+service in it can reach every address the host can, and every local user
+can reach its listeners.
 The containers run as UID/GID 10001 with a read-only root filesystem, no
 capabilities and `no-new-privileges`, except `init`: it runs as root with
 the default capabilities, gives the volumes to that user and exits.
+`accounts` runs as root the same way, copies the account file and exits, so
+the file on the host needs no particular owner.
+`redfish` waits for the manager's control socket, and restarts if it exits.
 
 ## Prerequisites
 
@@ -75,8 +89,54 @@ one holding `compose.yaml`; run the commands below there. Edit it:
 | Variable | Meaning |
 | --- | --- |
 | `QRAB_MANAGER_IMAGE` | The manager image; required ([The image](#the-image)) |
+| `QRAB_ACCOUNTS_FILE` | The account file instead of `./accounts.json` ([Accounts](#accounts)) |
+| `QRAB_REDFISH_PORT`, `QRAB_REDFISH_METRICS_PORT` | Redfish's host loopback ports, default 8081 and 9181 |
+| `QRAB_REDFISH_PUBLIC_DISCOVERY` | `true` serves the Redfish version object and service root without credentials |
 | `QRAB_VM_CONFIG` | Another VM config file instead of `./vm.json` |
 | `QRAB_KVM_GROUP` | With `compose.kvm.yaml`, the group that may open `/dev/kvm` |
+
+`compose.yaml` turns these into the services' own settings.
+`qrab-redfish --help` lists every setting Redfish reads, one per line, to
+add to the `environment` of its service.
+
+### Accounts
+
+The account file names each account, its role and an Argon2id hash of its
+password; it never holds a password itself. Admins get every power action;
+viewers read status, events and the redacted configuration.
+`qrab-redfish account` makes a file with one account from the password on
+its standard input, and prints the file. Read the password without echo, so
+that it stays out of the shell's history and the process list:
+
+```sh
+read -rsp 'Password: ' password; echo
+(umask 077; printf '%s\n' "$password" | podman run --rm -i --network none \
+    --entrypoint qrab-redfish localhost/qrab/manager:dev account admin admin > accounts.json)
+unset password
+```
+
+The first `admin` is the account's name (letters, digits, `_`, `-` and `.`,
+at most 64), the second its role, `admin` or `viewer`. A file holds up to 16
+accounts, each an entry of its `accounts` list:
+
+```json
+{
+  "accounts": [
+    {"username": "admin", "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$...", "role": "admin"},
+    {"username": "watcher", "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$...", "role": "viewer"}
+  ]
+}
+```
+
+Redfish reads the file at startup and refuses to start when it is missing,
+malformed, or its hashes are not Argon2id with 19 to 32 MiB of memory, two
+to four passes and one or two lanes. It checks two passwords at a time and
+gives an unknown name the same work as a known one. Each name, known or
+not, may have 16 wrong passwords in a burst, then four a second; beyond
+that, or when too many checks are waiting, Redfish answers 503 with
+`Retry-After`. Changes to the file take effect when `accounts` and `redfish`
+run again (`podman-compose up -d --force-recreate accounts redfish`), which
+also ends every Redfish session.
 
 ### The VM
 
@@ -120,6 +180,8 @@ podman-compose -f compose.yaml -f compose.kvm.yaml up -d
 `podman-compose config` (or `docker compose config`) prints the resolved
 file, and fails, naming the variable, when `.env` does not set
 `QRAB_MANAGER_IMAGE`.
+Without the account file, `accounts` exits naming it and Redfish does not
+run, so nobody can sign in; the VM still starts.
 
 The manager is healthy while its heartbeat is fresh, including when the VM is
 paused or powered off. `ready` additionally requires a running guest:
@@ -160,6 +222,54 @@ echo '{"op": "action", "action": "powerdown"}' |
 A powered-off VM stays off inside the running manager until `on`, with the
 same TPM and UEFI variables.
 
+## Redfish
+
+Every request, including the service root, needs an account's credentials:
+HTTP Basic on each request, or a Redfish session. Without them Redfish
+answers 401 with `WWW-Authenticate: Basic`.
+
+```sh
+curl -u admin http://127.0.0.1:8081/redfish/v1/Systems/1
+```
+
+A session checks the password once: `POST` the name and password to the
+session collection, and send its `X-Auth-Token` with each request. `DELETE`
+its `Location` to end it; otherwise it ends after 10 minutes without a
+request, and a day after it began.
+
+```sh
+read -rsp 'Password: ' password; echo
+curl -si -H 'Content-Type: application/json' \
+  -d "{\"UserName\":\"admin\",\"Password\":\"$password\"}" \
+  http://127.0.0.1:8081/redfish/v1/SessionService/Sessions
+unset password
+curl -H "X-Auth-Token: $TOKEN" http://127.0.0.1:8081/redfish/v1/Systems/1
+```
+
+`Systems/1` reports `PowerState` (`On`, `Paused`, `Off`, ...). Admins reset
+the VM with `ComputerSystem.Reset`; `Systems/1/ResetActionInfo` lists the
+allowed values (`On`, `ForceOn`, `GracefulShutdown`, `ForceOff`,
+`ForceRestart`, `PowerCycle`, `Pause`, `Resume`, `Nmi`, `GracefulRestart`):
+
+```sh
+curl -X POST -H "X-Auth-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ResetType":"ForceOff"}' \
+  http://127.0.0.1:8081/redfish/v1/Systems/1/Actions/ComputerSystem.Reset
+```
+
+Changes with Basic credentials must be JSON, and Redfish refuses them from
+a browser, which would send the credentials by itself.
+Redfish also serves the VM's events and their SSE stream, its live metric
+report, the guest agent's actions and boot override.
+Its Prometheus metrics, on `127.0.0.1:9181` (`QRAB_REDFISH_METRICS_PORT`),
+need no credentials: viewer-level data that every local user can read.
+
+Redfish's listeners are plain HTTP on the host's loopback: passwords and
+session tokens cross only that loopback, which other local users can
+connect to but not read. From another machine, forward the port over SSH
+(`ssh -L 8081:127.0.0.1:8081 vm-host`), or put an HTTPS reverse proxy on the
+host in front of `127.0.0.1:8081`.
+
 ## Stopping and state
 
 ```sh
@@ -178,6 +288,9 @@ keeps its TPM identity across `down` and `up`; `down -v` discards it. The
 the manager container is recreated (`podman-compose up -d --force-recreate
 manager`). Each VM needs its own copy of the directory and a project name of
 its own (`podman-compose -p <name>`).
+The `accounts` volume holds the copy of the account file, which `accounts`
+replaces on every start.
+Each VM also needs its own Redfish ports.
 
 ## What standalone supports
 
@@ -189,12 +302,20 @@ Supported:
 - TCG, or KVM with `compose.kvm.yaml`;
 - the manager's power actions, status and guest agent through its control
   socket;
+- the native Redfish API with local accounts and their admin and viewer
+  roles, by HTTP Basic or Redfish sessions: power, status, events and SSE,
+  the live metric report, the guest agent and boot override;
 - the manager's probes as health checks.
 
 Not supported:
 
 - guest NICs: the VM has `-nic none`;
 - live migration;
+- HTTPS on the listeners themselves: they are plain HTTP on loopback, for
+  local clients, an SSH tunnel or a reverse proxy you run;
+- changing accounts or passwords through Redfish: the account file is
+  read-only, and changes to it need the restart that [Accounts](#accounts)
+  describes;
 - growing CPUs and memory in place: nothing in this setup writes the size
   files that the manager's `hotplug` settings read.
 
@@ -210,5 +331,18 @@ The manager also reads these settings from its environment, which
 
 ## Troubleshooting
 
+- `accounts` exits saying there is no account file: make one as
+  [Accounts](#accounts) shows, as `./accounts.json` or the file that
+  `QRAB_ACCOUNTS_FILE` names. Docker and podman create a directory in place
+  of a missing file; remove it first.
+- `redfish` exits with `open Redfish local accounts`,
+  `invalid Redfish local account file` or
+  `unsupported Redfish Argon2id hash policy`: make the file as
+  [Accounts](#accounts) shows.
+- Redfish answers 503 with `Retry-After` to a password: that name has had
+  too many wrong passwords, or too many password checks are waiting. Wait
+  as long as `Retry-After` says, or sign in once and use a session.
+- `Address already in use`: another process holds a port on the host's
+  loopback; change `QRAB_REDFISH_PORT` or `QRAB_REDFISH_METRICS_PORT`.
 - The manager cannot open `/dev/kvm`: see [The VM](#the-vm) for the group,
   or set `"accelerator": "tcg"`.

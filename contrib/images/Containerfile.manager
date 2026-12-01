@@ -8,9 +8,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY projects ./projects
 RUN --mount=type=cache,id=qrab-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=qrab-manager-target,target=/src/target,sharing=locked cargo-fresh prepare \
     && cargo build --release --locked -p qrab-manager --bin qrab-manager \
+        -p qrab-redfish --bin qrab-redfish \
     && rustup target add x86_64-unknown-linux-musl \
     && cargo build --release --locked --target x86_64-unknown-linux-musl -p qrab-guest-agent --bin qrab-guest-agent \
     && cargo-fresh collect "$QRAB_REVISION" /out /src/target/release/qrab-manager \
+        /src/target/release/qrab-redfish \
         /src/target/x86_64-unknown-linux-musl/release/qrab-guest-agent
 
 FROM ${DEBIAN_IMAGE} AS demo-guest
@@ -49,6 +51,7 @@ RUN sh /usr/local/libexec/qrab-apt-https && apt-get update --error-on=any \
     && dpkg-query -W qemu-system-x86 qemu-utils qemu-block-extra ovmf swtpm libtpms0 > /usr/share/doc/qrab-manager/runtime-packages.txt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=manager-build /out/qrab-manager /usr/local/bin/qrab-manager
+COPY --from=manager-build /out/qrab-redfish /usr/local/bin/qrab-redfish
 COPY --from=manager-build /out/build-revision /usr/share/qrab/build-revision
 COPY --from=demo-guest /out /opt/qrab/demo
 COPY contrib/images/vm.json /etc/qrab/vm.json
