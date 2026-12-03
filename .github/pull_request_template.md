@@ -11,9 +11,8 @@ should look at closely. Link related issues (Fixes #123). -->
 
 - [ ] Every commit is signed off (`git commit -s`) under the
       [DCO](https://developercertificate.org/); the `DCO` check verifies this.
-- [ ] Commits are signed (`git commit -S`) if I can, and "Allow edits by
-      maintainers" is on: a maintainer re-signs any commit without a
-      maintainer signature before landing it by fast-forward.
+- [ ] Commits are unsigned, or signed so that GitHub shows them as
+      Verified (signing is optional).
 - [ ] The branch is rebased on the current `main` (landing is a
       fast-forward).
 - [ ] `bash contrib/check-runtime.sh` passes locally (fmt, clippy, tests,

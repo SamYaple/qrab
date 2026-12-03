@@ -33,14 +33,13 @@ the same ground as the CI jobs:
 
 ## Pull request flow
 
-Every change to `main` goes through a pull request, including the
-maintainers' own changes. GitHub rulesets enforce this.
-[docs/contributing-review.md](docs/contributing-review.md) has the details.
+Every change to `main` goes through a pull request, the maintainers' own
+included. [docs/contributing-review.md](docs/contributing-review.md)
+describes the rules GitHub enforces and why.
 
 1. **Fork and branch.** Fork `qrab-dev/qrab` and make your change on a
-   branch of your fork. Every change comes from a fork, the maintainers' own
-   included: no branch other than `main` is pushed to this repository.
-2. **Sign off every commit** (see below), and preferably sign it too (see
+   branch of your fork; the repository itself holds only `main`.
+2. **Sign off every commit** (see below). Signing commits is optional (see
    "Signing commits").
 3. **Open a pull request** against `main`. Fill in the template: what the
    change does, why, and how you tested it. Keep a pull request to one
@@ -50,35 +49,36 @@ maintainers' own changes. GitHub rulesets enforce this.
    branch must be up to date with `main`.
 5. **Get a code owner's review.** A maintainer listed in
    [.github/CODEOWNERS](.github/CODEOWNERS) must approve the latest push, and
-   every review thread must be resolved. Pushing new commits dismisses earlier
+   every review thread must be resolved. A new push dismisses earlier
    approvals.
-6. **Landing.** Maintainers land approved pull requests by signed
-   fast-forward: once the PR is approved and green, a maintainer moves `main`
-   to the PR's head commit with a push authenticated by their hardware
-   security key. The merge buttons are not used. Your commits reach `main`
-   unchanged, GitHub marks the PR merged, and `main` keeps a linear history
-   with no merge commits.
+6. **Landing.** A maintainer fast-forwards `main` to the pull request's
+   head with a push authenticated by their hardware security key; the
+   merge buttons are not used. The commits on your branch reach `main`
+   unchanged, with the same SHAs, and GitHub marks the pull request
+   merged.
 
-Address review feedback with new commits or by amending; either is fine,
-as long as every commit is signed off. Keep the branch rebased on `main`: a
-fast-forward is only possible from the current tip.
+Each commit lands as it is, so make every commit build and pass the checks.
+Address review feedback with new commits or by amending; either is fine, as
+long as every commit is signed off. When `main` moves before your pull
+request lands, rebase your branch onto it and push again; the new head needs
+a fresh approval. Maintainers do not push to your branch. If your pull
+request has fallen behind, a maintainer may instead land your commits
+rebased onto `main` in a pull request of their own: your authorship,
+message and sign-off stay, the maintainer becomes the committer and signs
+them, and your pull request is closed with a link to it.
 
 ## Signing commits
 
-Every commit on `main` carries a signature that GitHub verifies, made with a
-maintainer's security key. You SHOULD sign your own commits with an SSH or
-GPG key registered on your GitHub account (`git commit -S`, or
-`commit.gpgsign = true`), so that reviewers see them as verified.
+Signing your commits is optional. If you sign them, use an SSH or GPG key
+registered on your GitHub account (`git commit -S`, or
+`commit.gpgsign = true`), so that GitHub shows them as verified. A pull
+request whose commits carry a signature GitHub cannot verify does not land;
+drop or fix such a signature.
 
-Before landing, a maintainer re-signs every commit that is not signed by a
-maintainer key, including unsigned ones: the maintainer becomes the
-committer, and your authorship, author date, message and sign-off stay as
-they are. The maintainer pushes the re-signed commits to your PR branch (so
-leave "Allow edits by maintainers" on), CI runs again on them, and the
-maintainer approves that head. Re-signing changes the commit SHAs; when
-`main` reaches the new head, GitHub marks the PR merged as usual. Without
-maintainer edits the maintainer opens a new PR with the re-signed commits and
-closes yours with a link to it.
+The coding agents commit under a maintainer's name. Every commit with that
+maintainer as author or committer, and every commit of a pull request that
+an app opened, carries that maintainer's security-key signature, which no
+agent can make. That includes your commits when a maintainer rebases them.
 
 ## Developer Certificate of Origin
 
@@ -108,8 +108,7 @@ until it passes.
 ## Commit messages
 
 Commit messages follow the 50/72 rules. The maintainers hold their own
-commits to them strictly; for contributions they are recommended, and a
-maintainer may reword a message when re-signing it.
+commits to them strictly; for contributions they are recommended.
 
 - Write the subject in the imperative mood ("Add Redfish virtual media
   eject", not "Added" or "Adds"), at most 50 characters, starting with an
