@@ -203,6 +203,79 @@ async fn event_ids_and_log_entries_carry_the_manager_epoch() {
     assert_eq!(entry["Oem"]["Qrab"]["Epoch"], epoch);
 }
 
+/// A VNC client's connection as QEMU reports it: the client's and the
+/// server's addresses.
+fn vnc_connected() -> Value {
+    json!({
+        "client": {"host": "198.51.100.7", "service": "50112", "family": "ipv4", "websocket": true},
+        "server": {"host": "127.0.0.1", "service": "5900", "family": "ipv4", "websocket": false, "auth": "none"},
+    })
+}
+
+/// Open the SSE stream with session `token`, resuming after `last`.
+async fn open_stream_with(app: &AppState, token: &str, last: &str) -> axum::body::BodyDataStream {
+    let request = Request::builder()
+        .uri("/redfish/v1/EventService/SSE")
+        .header("x-auth-token", token)
+        .header("last-event-id", last)
+        .body(Body::empty())
+        .unwrap();
+    let response = qrab_redfish::router(app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().into_data_stream()
+}
+
+#[tokio::test]
+async fn viewers_read_event_data_without_client_addresses() {
+    let fixture = fixture();
+    record(&fixture, "VNC_CONNECTED", vnc_connected());
+    let reset = json!({"guest": false, "reason": "host-qmp-system-reset"});
+    record(&fixture, "RESET", reset.clone());
+    // Admins read the data as QEMU sent it; viewers without the addresses.
+    for (user, vnc) in [(ADMIN, vnc_connected()), (VIEWER, json!({}))] {
+        let token = login(&fixture.app, user).await;
+        let (status, _, entries) = call(
+            &fixture.app,
+            "GET",
+            "/redfish/v1/Managers/1/LogServices/Events/Entries",
+            Some(&token),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries["Members"][0]["Oem"]["Qrab"]["Data"], vnc, "{user}");
+        assert_eq!(
+            entries["Members"][1]["Oem"]["Qrab"]["Data"], reset,
+            "{user}"
+        );
+        let (status, _, entry) = call(
+            &fixture.app,
+            "GET",
+            "/redfish/v1/Managers/1/LogServices/Events/Entries/1",
+            Some(&token),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entry["Oem"]["Qrab"]["Data"], vnc, "{user}");
+        let mut body = open_stream_with(&fixture.app, &token, "0").await;
+        let frames = frames_until(&mut body, &sse_id(&fixture, 2)).await;
+        let data = |seq| {
+            let id = sse_id(&fixture, seq);
+            let (_, event) = frames
+                .iter()
+                .find(|(frame, _)| frame.as_deref() == Some(id.as_str()))
+                .unwrap();
+            event["Events"][0]["Oem"]["Qrab"]["Data"].clone()
+        };
+        assert_eq!(data(1), vnc, "{user}");
+        assert_eq!(data(2), reset, "{user}");
+    }
+}
+
 #[tokio::test]
 async fn the_after_query_resumes_like_last_event_id_and_the_header_wins() {
     let fixture = fixture();

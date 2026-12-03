@@ -70,8 +70,9 @@ pub(crate) fn qmp_event(event: &VmEvent, epoch: Option<&str>, payload: Payload) 
 }
 
 /// The SSE `Event` for a QMP event of numbering `epoch` (the page's
-/// [`pod::EventPage::epoch`]). Its `Id` and `EventId` are the event's
-/// [`EventCursor`], the same value as its SSE `id`.
+/// [`pod::EventPage::epoch`]), as an admin reads it: a viewer's has its
+/// `Oem.Qrab.Data` through [`viewer_data`](crate::viewer_data). Its `Id` and
+/// `EventId` are the event's [`EventCursor`], the same value as its SSE `id`.
 ///
 /// ```
 /// # let event = manager::pod::VmEvent { seq: 4, received_unix_ms: 0, qemu_time: None,
@@ -457,6 +458,7 @@ pub(crate) async fn sse(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Failure::unavailable("Too many event streams are open."))?;
+    let payload = Payload::for_role(who.role);
     let cursor = resume.unwrap_or_else(|| EventCursor::latest(&app.control.events(None, 1)));
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(who.expires.saturating_sub(auth::now()));
@@ -501,7 +503,7 @@ pub(crate) async fn sse(
                 queue.extend(page.events.iter().map(|event| {
                     (
                         Some(EventCursor::new(epoch, event.seq).to_string()),
-                        event_json(event, epoch),
+                        qmp_event(event, epoch, payload),
                     )
                 }));
                 if queue.is_empty() {

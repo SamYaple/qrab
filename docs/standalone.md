@@ -104,6 +104,8 @@ add to the `environment` of its service.
 The account file names each account, its role and an Argon2id hash of its
 password; it never holds a password itself. Admins get every power action;
 viewers read status, events and the redacted configuration.
+Their event data leaves out the addresses of network clients and
+listeners, such as a VNC connection's.
 `qrab-redfish account` makes a file with one account from the password on
 its standard input, and prints the file. Read the password without echo, so
 that it stays out of the shell's history and the process list:

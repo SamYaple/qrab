@@ -277,7 +277,7 @@ pub fn router(app: AppState) -> Router {
         )
         .route(
             "/redfish/v1/Managers/1/LogServices/Events/Entries/{id}",
-            get(log_entry),
+            get(log_entry_by_id),
         )
         .route(telemetry::DEFINITIONS, get(telemetry::definitions))
         .route(
@@ -1117,16 +1117,69 @@ fn event_time(event: &VmEvent) -> String {
     rfc3339(millis)
 }
 
-/// Whether a QMP record carries the raw QMP `Data`. Authenticated readers of
-/// the event log and the SSE stream get it.
+/// What a QMP record carries of the raw QMP `Data`. Admins reading the event
+/// log and the SSE stream get all of it; viewers get it without the members
+/// that name a network client or listener ([`viewer_data`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Payload {
     Included,
+    Redacted,
+}
+
+impl Payload {
+    /// What a reader of `role` gets.
+    fn for_role(role: Role) -> Self {
+        match role {
+            Role::Admin => Self::Included,
+            Role::Viewer => Self::Redacted,
+        }
+    }
+}
+
+/// The QMP events whose `Data` names a network client or listener, and the
+/// members that do: a VNC or SPICE connection's client and server (host,
+/// port and, for VNC, the client's x509 or SASL name), and the peer address
+/// of a stream netdev's connection.
+const CLIENT_MEMBERS: [(&str, &[&str]); 7] = [
+    ("VNC_CONNECTED", &["client", "server"]),
+    ("VNC_INITIALIZED", &["client", "server"]),
+    ("VNC_DISCONNECTED", &["client", "server"]),
+    ("SPICE_CONNECTED", &["client", "server"]),
+    ("SPICE_INITIALIZED", &["client", "server"]),
+    ("SPICE_DISCONNECTED", &["client", "server"]),
+    ("NETDEV_STREAM_CONNECTED", &["addr"]),
+];
+
+/// The `Data` of QMP event `name` as a viewer reads it: without the members
+/// that name a network client or listener.
+///
+/// ```
+/// # use serde_json::json;
+/// let data = json!({
+///     "client": {"host": "198.51.100.7", "service": "50112", "family": "ipv4", "websocket": true},
+///     "server": {"host": "127.0.0.1", "service": "5900", "family": "ipv4", "websocket": false, "auth": "none"},
+/// });
+/// assert_eq!(qrab_redfish::viewer_data("VNC_CONNECTED", &data), json!({}));
+/// let reset = json!({"guest": false, "reason": "host-qmp-system-reset"});
+/// assert_eq!(qrab_redfish::viewer_data("RESET", &reset), reset);
+/// ```
+pub fn viewer_data(name: &str, data: &Value) -> Value {
+    let mut data = data.clone();
+    let members = CLIENT_MEMBERS
+        .iter()
+        .find_map(|(event, members)| (*event == name).then_some(*members));
+    if let (Some(members), Some(object)) = (members, data.as_object_mut()) {
+        for member in members {
+            object.remove(*member);
+        }
+    }
+    data
 }
 
 fn oem(event: &VmEvent, epoch: Option<&str>, payload: Payload) -> Value {
     let data = match payload {
         Payload::Included => event.data.clone(),
+        Payload::Redacted => viewer_data(&event.event, &event.data),
     };
     json!({"Qrab": {
         "@odata.type": "#QrabEvent.v1_0_0.QrabEvent",
@@ -1138,8 +1191,13 @@ fn oem(event: &VmEvent, epoch: Option<&str>, payload: Payload) -> Value {
     }})
 }
 
-/// One `LogEntry`; `epoch` is the page's [`pod::EventPage::epoch`].
+/// One `LogEntry` as an admin reads it; `epoch` is the page's
+/// [`pod::EventPage::epoch`].
 pub fn log_entry_json(event: &VmEvent, epoch: Option<&str>) -> Value {
+    log_entry(event, epoch, Payload::Included)
+}
+
+fn log_entry(event: &VmEvent, epoch: Option<&str>, payload: Payload) -> Value {
     json!({
         "@odata.id": format!("{LOG}/Entries/{}", event.seq),
         "@odata.type": "#LogEntry.v1_17_0.LogEntry",
@@ -1150,7 +1208,7 @@ pub fn log_entry_json(event: &VmEvent, epoch: Option<&str>) -> Value {
         "Created": event_time(event),
         "Severity": severity(&event.event),
         "Message": event.event,
-        "Oem": oem(event, epoch, Payload::Included),
+        "Oem": oem(event, epoch, payload),
     })
 }
 
@@ -1158,7 +1216,8 @@ async fn log_entries(
     State(app): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Failure> {
-    principal(&app, &headers).await?;
+    let who = principal(&app, &headers).await?;
+    let payload = Payload::for_role(who.role);
     let page = app.control.events(None, pod::EVENT_PAGE_LIMIT);
     Ok(Json(collection(
         &format!("{LOG}/Entries"),
@@ -1166,23 +1225,29 @@ async fn log_entries(
         "QMP event log entries",
         page.events
             .iter()
-            .map(|event| log_entry_json(event, page.epoch.as_deref()))
+            .map(|event| log_entry(event, page.epoch.as_deref(), payload))
             .collect(),
     )))
 }
 
-async fn log_entry(
+async fn log_entry_by_id(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Failure> {
-    principal(&app, &headers).await?;
+    let who = principal(&app, &headers).await?;
     let seq: u64 = id.parse().map_err(|_| Failure::not_found())?;
     let page = app.control.events(Some(seq.saturating_sub(1)), 1);
     page.events
         .first()
         .filter(|event| event.seq == seq)
-        .map(|event| Json(log_entry_json(event, page.epoch.as_deref())))
+        .map(|event| {
+            Json(log_entry(
+                event,
+                page.epoch.as_deref(),
+                Payload::for_role(who.role),
+            ))
+        })
         .ok_or_else(Failure::not_found)
 }
 
