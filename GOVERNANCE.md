@@ -1,8 +1,8 @@
 # qrab Governance
 
-qrab uses a maintainer model sized for a young project. It currently has one
-maintainer, and this document describes how that changes as more people
-contribute.
+qrab uses a maintainer model sized for a young project. The maintainers are
+listed in [MAINTAINERS.md](MAINTAINERS.md), and this document describes the
+roles and how contributors take them on.
 
 ## Scope
 
