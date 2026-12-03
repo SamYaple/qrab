@@ -378,3 +378,90 @@ async fn a_changed_qmp_dropped_counter_is_one_stream_event() {
     assert_eq!(notices[0].1["Events"][0]["Oem"]["Qrab"]["QmpDropped"], 2);
     assert_eq!(frames.len(), 3, "{frames:?}");
 }
+
+/// How long the sessions of [`short_sessions`] last without use.
+const IDLE: Duration = Duration::from_secs(2);
+
+/// The fixture with sessions that end after [`IDLE`] without use and
+/// `lifetime` after they begin.
+fn short_sessions(lifetime: Duration) -> Fixture {
+    let mut fixture = fixture();
+    let auth = Arc::try_unwrap(fixture.app.auth).ok().unwrap();
+    fixture.app.auth = Arc::new(auth.with_session_timeouts(IDLE, lifetime));
+    fixture
+}
+
+/// Open the SSE stream with the session `token`.
+async fn stream_with(app: &AppState, token: &str) -> axum::body::BodyDataStream {
+    let response = qrab_redfish::router(app.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/redfish/v1/EventService/SSE")
+                .header("x-auth-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().into_data_stream()
+}
+
+#[tokio::test]
+async fn a_stream_keeps_its_session_from_idling_out_until_the_session_is_deleted() {
+    use futures_util::StreamExt;
+    let fixture = short_sessions(Duration::from_secs(3600));
+    let (token, location) = session(&fixture.app, VIEWER).await;
+    let mut body = stream_with(&fixture.app, &token).await;
+    // Only the stream uses the session, for longer than it may idle.
+    let quiet = tokio::time::timeout(IDLE + Duration::from_secs(1), body.next()).await;
+    assert!(
+        quiet.is_err(),
+        "the stream ended or sent something: {quiet:?}"
+    );
+    assert_eq!(fixture.app.streams.available_permits(), 1);
+    // The session is still valid, and the stream still delivers.
+    assert_eq!(
+        session_call(&fixture.app, "GET", &location, &token).await.0,
+        StatusCode::OK
+    );
+    record(&fixture, "STOP", json!({}));
+    frames_until(&mut body, &sse_id(&fixture, 1)).await;
+    // Deleting the session still ends the stream within about a second.
+    assert_eq!(
+        session_call(&fixture.app, "DELETE", &location, &token)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        while body.next().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream outlived its deleted session");
+    assert_eq!(fixture.app.streams.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_session_reaches_its_absolute_limit() {
+    use futures_util::StreamExt;
+    let fixture = short_sessions(Duration::from_secs(4));
+    let (token, location) = session(&fixture.app, VIEWER).await;
+    let opened = std::time::Instant::now();
+    let mut body = stream_with(&fixture.app, &token).await;
+    let ended = tokio::time::timeout(Duration::from_secs(8), async {
+        while body.next().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream outlived its session");
+    // The stream kept its session from idling out until the session's
+    // limit, three to four seconds after the session began (the limit
+    // counts whole Unix seconds): longer than the session may idle.
+    let lasted = opened.elapsed();
+    assert!(lasted > IDLE + Duration::from_millis(500), "{lasted:?}");
+    assert_eq!(fixture.app.streams.available_permits(), 2);
+    assert_eq!(
+        session_call(&fixture.app, "GET", &location, &token).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

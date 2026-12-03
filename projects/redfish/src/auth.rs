@@ -51,7 +51,8 @@ impl Role {
 pub struct Principal {
     pub subject: String,
     pub role: Role,
-    /// Unix seconds; live streams end here.
+    /// Unix seconds; live streams end here, except that one opened with a
+    /// session lasts as long as the session ([`Authenticator::stream_expiry`]).
     pub expires: u64,
     /// Resource identifier only; never a session token.
     pub session_id: Option<String>,
@@ -268,6 +269,12 @@ impl Authenticator {
     pub fn public_discovery(&self) -> bool {
         self.public_discovery
     }
+    /// End sessions after `idle` without use, and local accounts' sessions
+    /// `lifetime` after they begin, instead of after 10 minutes and a day.
+    pub fn with_session_timeouts(mut self, idle: Duration, lifetime: Duration) -> Self {
+        self.sessions = crate::sessions::Store::with_timeouts(idle, lifetime);
+        self
+    }
     pub fn basic_enabled(&self) -> bool {
         !self.local_accounts.is_empty()
     }
@@ -384,14 +391,17 @@ impl Authenticator {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Streaming checks do not refresh idle expiry. A revoked session is no
-    /// longer valid even when a stream was admitted before DELETE.
-    pub fn principal_active(&self, who: &Principal) -> bool {
-        now() < who.expires
-            && who
-                .session_id
-                .as_deref()
-                .is_none_or(|id| self.sessions.active(id))
+    /// When a stream admitted for `who` must end, in Unix seconds, or `None`
+    /// if it must end now. A stream opened with a session counts as using
+    /// the session, so each check keeps the session from idling out, and the
+    /// stream lasts until the session is deleted or reaches its absolute
+    /// limit. A stream opened with any other credential ends at its expiry.
+    pub fn stream_expiry(&self, who: &Principal) -> Option<u64> {
+        let expires = match who.session_id.as_deref() {
+            Some(id) => self.sessions.touch(id)?,
+            None => who.expires,
+        };
+        (now() < expires).then_some(expires)
     }
 }
 

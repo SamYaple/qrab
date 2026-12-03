@@ -16,24 +16,43 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Mutex, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 pub const SERVICE: &str = "/redfish/v1/SessionService";
 pub const COLLECTION: &str = "/redfish/v1/SessionService/Sessions";
+/// Seconds a session lasts without use, by default.
 const TIMEOUT: u64 = 600;
+/// Seconds a local account's session lasts at most, by default.
+const LIFETIME: u64 = 86400;
 const CAPACITY: usize = 64;
 
-#[derive(Default)]
-pub(crate) struct Store(Mutex<HashMap<[u8; 32], Session>>);
+pub(crate) struct Store {
+    map: Mutex<HashMap<[u8; 32], Session>>,
+    /// How long a session lasts without use.
+    idle: Duration,
+    /// How long a local account's session lasts at most.
+    lifetime: Duration,
+}
+impl Default for Store {
+    fn default() -> Self {
+        Self::with_timeouts(Duration::from_secs(TIMEOUT), Duration::from_secs(LIFETIME))
+    }
+}
 struct Session {
     id: String,
     principal: Principal,
     last_used: Instant,
+    /// How long it lasts without use.
+    idle: Duration,
     absolute: u64,
 }
 impl Session {
     fn valid(&self) -> bool {
-        auth::now() < self.absolute && self.last_used.elapsed().as_secs() < TIMEOUT
+        auth::now() < self.absolute && self.last_used.elapsed() < self.idle
     }
     fn view(&self) -> Value {
         json!({"@odata.id":format!("{COLLECTION}/{}",self.id),"@odata.type":"#Session.v1_8_0.Session",
@@ -43,13 +62,20 @@ impl Session {
     }
 }
 impl Store {
+    pub(crate) fn with_timeouts(idle: Duration, lifetime: Duration) -> Self {
+        Self {
+            map: Mutex::default(),
+            idle,
+            lifetime,
+        }
+    }
     fn create(
         &self,
         mut principal: Principal,
         absolute: u64,
     ) -> Result<(String, String, Value), Failure> {
         let mut map = self
-            .0
+            .map
             .lock()
             .map_err(|_| Failure::unavailable("Session store unavailable."))?;
         map.retain(|_, s| s.valid());
@@ -69,6 +95,7 @@ impl Store {
             id: id.clone(),
             principal,
             last_used: Instant::now(),
+            idle: self.idle,
             absolute,
         };
         let view = session.view();
@@ -85,19 +112,25 @@ impl Store {
             return Err(Rejection::Unauthenticated);
         }
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut map = self.0.lock().map_err(|_| Rejection::Unauthenticated)?;
+        let mut map = self.map.lock().map_err(|_| Rejection::Unauthenticated)?;
         map.retain(|_, s| s.valid());
         let session = map.get_mut(&key).ok_or(Rejection::Unauthenticated)?;
         session.last_used = Instant::now();
         let mut principal = session.principal.clone();
-        principal.expires = session.absolute.min(auth::now().saturating_add(TIMEOUT));
+        principal.expires = session
+            .absolute
+            .min(auth::now().saturating_add(session.idle.as_secs()));
         Ok(principal)
     }
-    pub(crate) fn active(&self, id: &str) -> bool {
-        self.0
-            .lock()
-            .ok()
-            .is_some_and(|map| map.values().any(|s| s.id == id && s.valid()))
+    /// Session `id`'s absolute expiry, while it is valid. This counts as
+    /// using the session, as a request with its token does: an event stream
+    /// opened with the session calls it on every check of its credential,
+    /// so the session does not idle out while the stream is open.
+    pub(crate) fn touch(&self, id: &str) -> Option<u64> {
+        let mut map = self.map.lock().ok()?;
+        let session = map.values_mut().find(|s| s.id == id && s.valid())?;
+        session.last_used = Instant::now();
+        Some(session.absolute)
     }
 }
 
@@ -118,7 +151,8 @@ pub fn routes() -> Router<AppState> {
 async fn service(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
     principal(&app, &headers).await?;
     let service = json!({"@odata.id":SERVICE,"@odata.type":"#SessionService.v1_1_9.SessionService",
-        "Id":"SessionService","Name":"Session Service","ServiceEnabled":true,"SessionTimeout":TIMEOUT,
+        "Id":"SessionService","Name":"Session Service","ServiceEnabled":true,
+        "SessionTimeout":app.auth.sessions.idle.as_secs(),
         "Status":{"State":"Enabled","Health":"OK"},"Sessions":link(COLLECTION)});
     Ok(Json(service))
 }
@@ -201,7 +235,8 @@ async fn create(
         .await
         .map_err(Failure::from)?;
     // Local sessions have a sliding idle timeout and a one-day hard ceiling.
-    created(&app.auth.sessions, who, auth::now().saturating_add(86400))
+    let absolute = auth::now().saturating_add(app.auth.sessions.lifetime.as_secs());
+    created(&app.auth.sessions, who, absolute)
 }
 fn created(store: &Store, who: Principal, absolute: u64) -> Result<Response, Failure> {
     let (token, location, body) = store.create(who, absolute)?;
@@ -222,7 +257,7 @@ async fn list(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Va
     let mut map = app
         .auth
         .sessions
-        .0
+        .map
         .lock()
         .map_err(|_| Failure::unavailable("Session store unavailable."))?;
     map.retain(|_, s| s.valid());
@@ -248,7 +283,7 @@ async fn get_session(
     let map = app
         .auth
         .sessions
-        .0
+        .map
         .lock()
         .map_err(|_| Failure::unavailable("Session store unavailable."))?;
     let session = map
@@ -269,7 +304,7 @@ async fn delete(
     let mut map = app
         .auth
         .sessions
-        .0
+        .map
         .lock()
         .map_err(|_| Failure::unavailable("Session store unavailable."))?;
     let (key, session) = map
@@ -322,19 +357,21 @@ mod tests {
     #[test]
     fn secrets_are_distinct_and_expiration_and_revocation_are_enforced() {
         let store = Store::default();
-        let (token, location, view) = store.create(user(), auth::now() + 300).unwrap();
+        let absolute = auth::now() + 300;
+        let (token, location, view) = store.create(user(), absolute).unwrap();
         assert!(!location.contains(&token));
         assert!(!view.to_string().contains(&token));
         assert_eq!(view["UserName"], "test");
         assert_eq!(view["Roles"], json!(["ReadOnly"]));
         let who = store.authenticate(&token).unwrap();
-        assert!(store.active(who.session_id.as_ref().unwrap()));
+        let id = who.session_id.as_ref().unwrap();
+        assert_eq!(store.touch(id), Some(absolute));
         assert_eq!(
             store.authenticate("guess").unwrap_err(),
             Rejection::Unauthenticated
         );
-        store.0.lock().unwrap().clear();
-        assert!(!store.active(who.session_id.as_ref().unwrap()));
+        store.map.lock().unwrap().clear();
+        assert_eq!(store.touch(id), None);
         assert_eq!(
             store.authenticate(&token).unwrap_err(),
             Rejection::Unauthenticated
@@ -349,8 +386,8 @@ mod tests {
     fn idle_and_capacity_are_bounded() {
         let store = Store::default();
         let (token, _, _) = store.create(user(), auth::now() + 3600).unwrap();
-        for s in store.0.lock().unwrap().values_mut() {
-            s.last_used = Instant::now() - std::time::Duration::from_secs(TIMEOUT);
+        for s in store.map.lock().unwrap().values_mut() {
+            s.last_used = Instant::now() - s.idle;
         }
         assert!(store.authenticate(&token).is_err());
         for _ in 0..CAPACITY {

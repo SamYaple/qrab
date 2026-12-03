@@ -435,8 +435,11 @@ pub fn resume_cursor(
     Ok(header.or(after))
 }
 
-/// Live events close on credential expiry or session revocation. Idle streams
-/// do not refresh a session's last authenticated request time.
+/// Live events close on credential expiry or session revocation. A stream
+/// opened with a session keeps the session in use, so the session does not
+/// idle out while the stream is open; the stream ends when the session is
+/// deleted or reaches its absolute limit
+/// ([`auth::Authenticator::stream_expiry`]).
 ///
 /// Only QMP events carry an SSE `id` (their [`EventCursor`]). Gap and
 /// QMP-dropped notices omit it, so the client's Last-Event-ID stays the last
@@ -460,8 +463,9 @@ pub(crate) async fn sse(
         .map_err(|_| Failure::unavailable("Too many event streams are open."))?;
     let payload = Payload::for_role(who.role);
     let cursor = resume.unwrap_or_else(|| EventCursor::latest(&app.control.events(None, 1)));
+    let expires = app.auth.stream_expiry(&who).unwrap_or_default();
     let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(who.expires.saturating_sub(auth::now()));
+        tokio::time::Instant::now() + Duration::from_secs(expires.saturating_sub(auth::now()));
     let state = (
         app,
         cursor,
@@ -474,7 +478,8 @@ pub(crate) async fn sse(
         state,
         move |(app, mut cursor, mut dropped, mut queue, permit, who)| async move {
             loop {
-                if tokio::time::Instant::now() >= deadline || !app.auth.principal_active(&who) {
+                if tokio::time::Instant::now() >= deadline || app.auth.stream_expiry(&who).is_none()
+                {
                     return None;
                 }
                 if let Some((id, value)) = queue.pop_front() {

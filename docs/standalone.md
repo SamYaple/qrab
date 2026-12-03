@@ -237,7 +237,8 @@ curl -u admin http://127.0.0.1:8081/redfish/v1/Systems/1
 A session checks the password once: `POST` the name and password to the
 session collection, and send its `X-Auth-Token` with each request. `DELETE`
 its `Location` to end it; otherwise it ends after 10 minutes without a
-request, and a day after it began.
+request, and a day after it began. An event stream opened with the session
+keeps it in use for as long as the stream is open.
 
 ```sh
 read -rsp 'Password: ' password; echo
