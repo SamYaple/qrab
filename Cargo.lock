@@ -438,9 +438,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
@@ -502,9 +502,9 @@ version = "0.1.0"
 
 [[package]]
 name = "qrab-qapi"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79829b7863b25b7d2e6dc78f8482040dc300b67d0dc7a8be372967de11eef44e"
+checksum = "1b6c6730f32f50c0087348df8fc7dc306007bd7eb589be1acdf4ca82728a98dc"
 dependencies = [
  "qrab-qapi-core",
  "qrab-qapi-macros",
@@ -514,9 +514,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "678d3f586f40840a95bc096846fc9bab0a9dfc64bdeddb1947d2079284fbff55"
+checksum = "cd66ebbe7ad29c7ca1e51a42e5ec53d5bae6f8b410c0c7eee26cb4cbdde76f98"
 dependencies = [
  "serde",
  "serde_json",
@@ -525,9 +525,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-macros"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cedb26f41c264ab5a6ece217c82f9b2c8ad54e0bace6e78c94db279924330a28"
+checksum = "dc528c0080f53f5d33aab781c447b1be9b24966b65e1734bb80058d7d4c76a13"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -536,11 +536,12 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-protocol"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5436137439c4fb655b46ae156a1b81e40a4ee1d253e4223d688742e237e39df"
+checksum = "2ddb97ffe9b7e496d3c9d5d304013e7f5c226961afbae2640a10fbab3de315f6"
 dependencies = [
  "getrandom",
+ "memchr",
  "qrab-qapi-core",
  "rustix",
  "serde",
