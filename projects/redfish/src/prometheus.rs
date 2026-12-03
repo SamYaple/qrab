@@ -1,9 +1,17 @@
 //! Prometheus text exposition of viewer-level VM metrics on a separate,
 //! unauthenticated listener. Scrapes within [`WINDOW`] share one collection.
 //! Only scrapes addressed to localhost or an IP address are answered.
-use super::*;
-use std::fmt::Write as _;
-use tokio::time::Instant;
+use crate::{AppState, bounded, power};
+use axum::{
+    Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use manager::pod;
+use std::{fmt::Write as _, sync::Arc, time::Duration};
+use tokio::{sync::Semaphore, time::Instant};
 
 pub const PATH: &str = "/metrics";
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";

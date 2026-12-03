@@ -1,12 +1,12 @@
 //! In-memory, bounded, revocable Redfish sessions. A session's token is
 //! returned exactly once in X-Auth-Token; only its SHA-256 digest is retained.
 use crate::{
-    AppState, Failure, Json,
+    AppState, Failure, Resource,
     auth::{self, Principal, Rejection, Role},
-    collection, link, principal,
+    collection, link, now_secs, principal,
 };
 use axum::{
-    Json as InputJson, Router,
+    Json, Router,
     extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -56,13 +56,19 @@ struct Session {
 }
 impl Session {
     fn valid(&self) -> bool {
-        auth::now() < self.absolute && self.last_used.elapsed() < self.idle
+        now_secs() < self.absolute && self.last_used.elapsed() < self.idle
     }
     fn view(&self) -> Value {
-        json!({"@odata.id":format!("{COLLECTION}/{}",self.id),"@odata.type":"#Session.v1_8_0.Session",
-            "Id":self.id,"Name":"User Session","UserName":user_name(&self.principal),
-            "Roles":[self.principal.role.redfish_role()],
-            "SessionType":"Redfish", "ExpirationTime":crate::rfc3339(self.absolute.saturating_mul(1000))})
+        json!({
+            "@odata.id": format!("{COLLECTION}/{}", self.id),
+            "@odata.type": "#Session.v1_8_0.Session",
+            "Id": self.id,
+            "Name": "User Session",
+            "UserName": user_name(&self.principal),
+            "Roles": [self.principal.role.redfish_role()],
+            "SessionType": "Redfish",
+            "ExpirationTime": crate::rfc3339(self.absolute.saturating_mul(1000)),
+        })
     }
 }
 impl Store {
@@ -132,7 +138,7 @@ impl Store {
         let mut principal = session.principal.clone();
         principal.expires = session
             .absolute
-            .min(auth::now().saturating_add(session.idle.as_secs()));
+            .min(now_secs().saturating_add(session.idle.as_secs()));
         Ok(principal)
     }
     /// Session `id`'s absolute expiry, while it is valid. This counts as
@@ -161,27 +167,55 @@ pub fn routes() -> Router<AppState> {
         .route("/redfish/v1/AccountService/Roles", get(roles))
         .route("/redfish/v1/AccountService/Roles/{id}", get(role))
 }
-async fn service(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn service(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    let service = json!({"@odata.id":SERVICE,"@odata.type":"#SessionService.v1_1_9.SessionService",
-        "Id":"SessionService","Name":"Session Service","ServiceEnabled":true,
-        "SessionTimeout":app.auth.sessions.idle.as_secs(),
-        "Status":{"State":"Enabled","Health":"OK"},"Sessions":link(COLLECTION)});
-    Ok(Json(service))
+    let service = json!({
+        "@odata.id": SERVICE,
+        "@odata.type": "#SessionService.v1_1_9.SessionService",
+        "Id": "SessionService",
+        "Name": "Session Service",
+        "ServiceEnabled": true,
+        "SessionTimeout": app.auth.sessions.idle.as_secs(),
+        "Status": {
+            "State": "Enabled",
+            "Health": "OK",
+        },
+        "Sessions": link(COLLECTION),
+    });
+    Ok(Resource(service))
 }
-async fn accounts(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn accounts(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(
-        json!({"@odata.id":"/redfish/v1/AccountService","@odata.type":"#AccountService.v1_18_0.AccountService",
-        "Id":"AccountService","Name":"Account Service","ServiceEnabled":true,
-        "Roles":link("/redfish/v1/AccountService/Roles"),
-        "HTTPBasicAuth":if app.auth.basic_enabled(){"Enabled"}else{"Disabled"},
-        "Status":{"State":"Enabled","Health":"OK"}}),
-    ))
+    Ok(Resource(json!({
+        "@odata.id": "/redfish/v1/AccountService",
+        "@odata.type": "#AccountService.v1_18_0.AccountService",
+        "Id": "AccountService",
+        "Name": "Account Service",
+        "ServiceEnabled": true,
+        "Roles": link("/redfish/v1/AccountService/Roles"),
+        "HTTPBasicAuth": if app.auth.basic_enabled() {
+            "Enabled"
+        } else {
+            "Disabled"
+        },
+        "Status": {
+            "State": "Enabled",
+            "Health": "OK",
+        },
+    })))
 }
-async fn roles(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn roles(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         "/redfish/v1/AccountService/Roles",
         "RoleCollection",
         "Roles",
@@ -195,7 +229,7 @@ async fn role(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let privileges = match id.as_str() {
         "Administrator" => vec![
@@ -209,11 +243,16 @@ async fn role(
         "ReadOnly" => vec!["Login", "ConfigureSelf"],
         _ => return Err(Failure::not_found()),
     };
-    Ok(Json(
-        json!({"@odata.id":format!("/redfish/v1/AccountService/Roles/{id}"),
-        "@odata.type":"#Role.v1_3_0.Role", "Id":id,"RoleId":id,"Name":format!("{id} Role"),
-        "IsPredefined":true,"AssignedPrivileges":privileges,"OemPrivileges":[]}),
-    ))
+    Ok(Resource(json!({
+        "@odata.id": format!("/redfish/v1/AccountService/Roles/{id}"),
+        "@odata.type": "#Role.v1_3_0.Role",
+        "Id": id,
+        "RoleId": id,
+        "Name": format!("{id} Role"),
+        "IsPredefined": true,
+        "AssignedPrivileges": privileges,
+        "OemPrivileges": [],
+    })))
 }
 
 #[derive(Deserialize)]
@@ -227,12 +266,12 @@ struct Credentials {
 async fn create(
     State(app): State<AppState>,
     headers: HeaderMap,
-    body: Result<InputJson<Credentials>, JsonRejection>,
+    body: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<Response, Failure> {
     if headers.contains_key("x-auth-token") {
         return Err(Failure::unauthenticated());
     }
-    let InputJson(credentials) = body.map_err(json_rejection)?;
+    let Json(credentials) = body.map_err(json_rejection)?;
     if let Some(value) =
         auth::unique_header(&headers, "authorization").map_err(|_| Failure::unauthenticated())?
     {
@@ -248,12 +287,12 @@ async fn create(
         .await
         .map_err(Failure::from)?;
     // Local sessions have a sliding idle timeout and a one-day hard ceiling.
-    let absolute = auth::now().saturating_add(app.auth.sessions.lifetime.as_secs());
+    let absolute = now_secs().saturating_add(app.auth.sessions.lifetime.as_secs());
     created(&app.auth.sessions, who, absolute)
 }
 fn created(store: &Store, who: Principal, absolute: u64) -> Result<Response, Failure> {
     let (token, location, body) = store.create(who, absolute)?;
-    let mut response = (StatusCode::CREATED, Json(body)).into_response();
+    let mut response = (StatusCode::CREATED, Resource(body)).into_response();
     let mut value = HeaderValue::from_str(&token)
         .map_err(|_| Failure::unavailable("Session header unavailable."))?;
     value.set_sensitive(true);
@@ -265,7 +304,7 @@ fn created(store: &Store, who: Principal, absolute: u64) -> Result<Response, Fai
     );
     Ok(response)
 }
-async fn list(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn list(State(app): State<AppState>, headers: HeaderMap) -> Result<Resource<Value>, Failure> {
     let who = principal(&app, &headers).await?;
     let mut map = app
         .auth
@@ -280,7 +319,7 @@ async fn list(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Va
         .map(|s| link(&format!("{COLLECTION}/{}", s.id)))
         .collect();
     members.sort_by_key(|v| v["@odata.id"].as_str().unwrap_or_default().to_owned());
-    Ok(Json(collection(
+    Ok(Resource(collection(
         COLLECTION,
         "SessionCollection",
         "Sessions",
@@ -291,7 +330,7 @@ async fn get_session(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = principal(&app, &headers).await?;
     let map = app
         .auth
@@ -306,7 +345,7 @@ async fn get_session(
     if who.role != Role::Admin && !same_owner(&who, &session.principal) {
         return Err(Failure::forbidden());
     }
-    Ok(Json(session.view()))
+    Ok(Resource(session.view()))
 }
 async fn delete(
     State(app): State<AppState>,
@@ -368,14 +407,14 @@ pub(crate) mod tests {
         Principal {
             subject: "local:test".into(),
             role: Role::Viewer,
-            expires: auth::now() + 300,
+            expires: now_secs() + 300,
             session_id: None,
         }
     }
     #[test]
     fn secrets_are_distinct_and_expiration_and_revocation_are_enforced() {
         let store = Store::default();
-        let absolute = auth::now() + 300;
+        let absolute = now_secs() + 300;
         let (token, location, view) = store.create(user(), absolute).unwrap();
         assert!(!location.contains(&token));
         assert!(!view.to_string().contains(&token));
@@ -394,7 +433,7 @@ pub(crate) mod tests {
             store.authenticate(&token).unwrap_err(),
             Rejection::Unauthenticated
         );
-        let (token, _, _) = store.create(user(), auth::now()).unwrap();
+        let (token, _, _) = store.create(user(), now_secs()).unwrap();
         assert_eq!(
             store.authenticate(&token).unwrap_err(),
             Rejection::Unauthenticated
@@ -403,7 +442,7 @@ pub(crate) mod tests {
     #[test]
     fn idle_capacity_and_each_accounts_share_are_bounded() {
         let store = Store::default();
-        let (token, _, _) = store.create(user(), auth::now() + 3600).unwrap();
+        let (token, _, _) = store.create(user(), now_secs() + 3600).unwrap();
         for s in store.map.lock().unwrap().values_mut() {
             s.last_used = Instant::now() - s.idle;
         }
@@ -412,12 +451,12 @@ pub(crate) mod tests {
             subject: format!("local:test{n}"),
             ..user()
         };
-        let refusal = |who| store.create(who, auth::now() + 3600).unwrap_err();
+        let refusal = |who| store.create(who, now_secs() + 3600).unwrap_err();
         // Each account fills its share and no more; the others keep theirs.
         let mut shares_full = Vec::new();
         for n in 0..CAPACITY / ACCOUNT_CAPACITY {
             for _ in 0..ACCOUNT_CAPACITY {
-                store.create(account(n), auth::now() + 3600).unwrap();
+                store.create(account(n), now_secs() + 3600).unwrap();
             }
             shares_full.push(refusal(account(n)));
         }

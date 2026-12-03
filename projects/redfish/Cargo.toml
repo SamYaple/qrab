@@ -32,6 +32,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 qapi-protocol = { workspace = true }
+tempfile = { workspace = true }
 
 # cargo-machete matches dependencies by package name; these are used
 # through their library names (qrab-manager as `manager`).

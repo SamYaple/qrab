@@ -1,6 +1,15 @@
 //! The TelemetryService: the live VM metric report, its definitions and
 //! this service's resource use.
-use super::*;
+use crate::{
+    AppState, Failure, MANAGER_READ_TIMEOUT, READ_TIMEOUT, Resource, bounded, collection, link,
+    principal, rfc3339,
+};
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+};
+use manager::pod;
+use serde_json::{Value, json};
 
 pub(super) const SERVICE: &str = "/redfish/v1/TelemetryService";
 const REPORTS: &str = "/redfish/v1/TelemetryService/MetricReports";
@@ -10,23 +19,28 @@ pub(super) const METRICS: &str = "/redfish/v1/Systems/1/Oem/Qrab/Metrics";
 pub(super) async fn service(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let service = json!({
-        "@odata.id":SERVICE,"@odata.type":"#TelemetryService.v1_4_0.TelemetryService",
-        "Id":"TelemetryService","Name":"VM telemetry","ServiceEnabled":true,
-        "MetricReports":link(REPORTS),"MetricDefinitions":link(DEFINITIONS),"MetricReportDefinitions":link(REPORT_DEFINITIONS)
+        "@odata.id": SERVICE,
+        "@odata.type": "#TelemetryService.v1_4_0.TelemetryService",
+        "Id": "TelemetryService",
+        "Name": "VM telemetry",
+        "ServiceEnabled": true,
+        "MetricReports": link(REPORTS),
+        "MetricDefinitions": link(DEFINITIONS),
+        "MetricReportDefinitions": link(REPORT_DEFINITIONS),
     });
-    Ok(Json(service))
+    Ok(Resource(service))
 }
 
 pub(super) async fn reports(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let reports = vec![link(REPORT)];
-    Ok(Json(collection(
+    Ok(Resource(collection(
         REPORTS,
         "MetricReportCollection",
         "VM metric reports",
@@ -45,16 +59,23 @@ async fn sample(app: &AppState, headers: &HeaderMap) -> Result<pod::VmMetrics, F
 pub(super) async fn metrics(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let sample = sample(&app, &headers).await?;
-    Ok(Json(json!({
-        "@odata.id":METRICS,"@odata.type":"#QrabMetrics.v1_0_0.QrabMetrics",
-        "Id":"Metrics","Name":"Live QMP VM metrics","Timestamp":rfc3339(sample.observed_unix_ms),
-        "LogicalProcessors":sample.logical_processors,"MemoryBytes":sample.memory_bytes,
-        "BlockReadBytes":sample.block_read_bytes,"BlockWriteBytes":sample.block_write_bytes,
-        "BlockReadOperations":sample.block_read_operations,"BlockWriteOperations":sample.block_write_operations,
-        "BlockFlushOperations":sample.block_flush_operations,
-        "BlockReadTimeNanoseconds":sample.block_read_time_ns,"BlockWriteTimeNanoseconds":sample.block_write_time_ns
+    Ok(Resource(json!({
+        "@odata.id": METRICS,
+        "@odata.type": "#QrabMetrics.v1_0_0.QrabMetrics",
+        "Id": "Metrics",
+        "Name": "Live QMP VM metrics",
+        "Timestamp": rfc3339(sample.observed_unix_ms),
+        "LogicalProcessors": sample.logical_processors,
+        "MemoryBytes": sample.memory_bytes,
+        "BlockReadBytes": sample.block_read_bytes,
+        "BlockWriteBytes": sample.block_write_bytes,
+        "BlockReadOperations": sample.block_read_operations,
+        "BlockWriteOperations": sample.block_write_operations,
+        "BlockFlushOperations": sample.block_flush_operations,
+        "BlockReadTimeNanoseconds": sample.block_read_time_ns,
+        "BlockWriteTimeNanoseconds": sample.block_write_time_ns,
     })))
 }
 
@@ -74,23 +95,29 @@ pub(super) fn report(sample: &pod::VmMetrics) -> Value {
     .into_iter()
     .map(|(name, value)| {
         json!({
-            "MetricId":name,"MetricProperty":format!("{METRICS}#/{name}"),
-            "MetricValue":value.to_string(),"Timestamp":timestamp
+            "MetricId": name,
+            "MetricProperty": format!("{METRICS}#/{name}"),
+            "MetricValue": value.to_string(),
+            "Timestamp": timestamp,
         })
     })
     .collect();
     json!({
-        "@odata.id":REPORT,"@odata.type":"#MetricReport.v1_5_2.MetricReport",
-        "Id":"VM","Name":"Live QMP VM report","Timestamp":timestamp,"MetricValues":values,
-        "MetricReportDefinition":link(&format!("{REPORT_DEFINITIONS}/VM"))
+        "@odata.id": REPORT,
+        "@odata.type": "#MetricReport.v1_5_2.MetricReport",
+        "Id": "VM",
+        "Name": "Live QMP VM report",
+        "Timestamp": timestamp,
+        "MetricValues": values,
+        "MetricReportDefinition": link(&format!("{REPORT_DEFINITIONS}/VM")),
     })
 }
 
 pub(super) async fn vm_report(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
-    Ok(Json(report(&sample(&app, &headers).await?)))
+) -> Result<Resource<Value>, Failure> {
+    Ok(Resource(report(&sample(&app, &headers).await?)))
 }
 
 pub(super) const DEFINITIONS: &str = "/redfish/v1/TelemetryService/MetricDefinitions";
@@ -112,9 +139,9 @@ fn metric_specs() -> [(&'static str, &'static str, &'static str); 9] {
 pub(super) async fn definitions(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         DEFINITIONS,
         "MetricDefinitionCollection",
         "VM metric definitions",
@@ -129,25 +156,31 @@ pub(super) async fn definition(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let (_, units, kind) = metric_specs()
         .into_iter()
         .find(|(name, _, _)| *name == id)
         .ok_or_else(Failure::not_found)?;
-    Ok(Json(
-        json!({"@odata.id":format!("{DEFINITIONS}/{id}"),"@odata.type":"#MetricDefinition.v1_3_5.MetricDefinition",
-        "Id":id,"Name":id,"MetricDataType":"Integer","MetricType":kind,"Implementation":"DigitalMeter","Units":units,
-        "MetricProperties":[format!("{METRICS}#/{id}")]}),
-    ))
+    Ok(Resource(json!({
+        "@odata.id": format!("{DEFINITIONS}/{id}"),
+        "@odata.type": "#MetricDefinition.v1_3_5.MetricDefinition",
+        "Id": id,
+        "Name": id,
+        "MetricDataType": "Integer",
+        "MetricType": kind,
+        "Implementation": "DigitalMeter",
+        "Units": units,
+        "MetricProperties": [format!("{METRICS}#/{id}")],
+    })))
 }
 
 pub(super) async fn report_definitions(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         REPORT_DEFINITIONS,
         "MetricReportDefinitionCollection",
         "VM report definitions",
@@ -158,26 +191,45 @@ pub(super) async fn report_definitions(
 pub(super) async fn report_definition(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    let definition = json!({"@odata.id":format!("{REPORT_DEFINITIONS}/VM"),"@odata.type":"#MetricReportDefinition.v1_4_4.MetricReportDefinition",
-        "Id":"VM","Name":"VM metric report","MetricReportDefinitionEnabled":true,
-        "MetricReportDefinitionType":"OnRequest",
-        "ReportUpdates":"Overwrite","ReportActions":[],"MetricReport":link(REPORT),
-        "Metrics":metric_specs().iter().map(|(name,_,_)|json!({"MetricId":name,"MetricProperties":[format!("{METRICS}#/{name}")]})).collect::<Vec<_>>()});
-    Ok(Json(definition))
+    let definition = json!({
+        "@odata.id": format!("{REPORT_DEFINITIONS}/VM"),
+        "@odata.type": "#MetricReportDefinition.v1_4_4.MetricReportDefinition",
+        "Id": "VM",
+        "Name": "VM metric report",
+        "MetricReportDefinitionEnabled": true,
+        "MetricReportDefinitionType": "OnRequest",
+        "ReportUpdates": "Overwrite",
+        "ReportActions": [],
+        "MetricReport": link(REPORT),
+        "Metrics": metric_specs()
+            .iter()
+            .map(|(name, _, _)| json!({
+                "MetricId": name,
+                "MetricProperties": [format!("{METRICS}#/{name}")],
+            }))
+            .collect::<Vec<_>>(),
+    });
+    Ok(Resource(definition))
 }
 
 pub(super) async fn resources(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let local = pod::ResourceUsage::sample();
     let manager = bounded(&app, MANAGER_READ_TIMEOUT, app.control.resource_usage()).await;
-    let resources = json!({"@odata.id":"/redfish/v1/Managers/1/Oem/Qrab/Resources","@odata.type":"#QrabServiceResources.v1_0_0.QrabServiceResources",
-        "Id":"Resources","Name":"Service resource accounting","Redfish":local,"Manager":manager});
-    Ok(Json(resources))
+    let resources = json!({
+        "@odata.id": "/redfish/v1/Managers/1/Oem/Qrab/Resources",
+        "@odata.type": "#QrabServiceResources.v1_0_0.QrabServiceResources",
+        "Id": "Resources",
+        "Name": "Service resource accounting",
+        "Redfish": local,
+        "Manager": manager,
+    });
+    Ok(Resource(resources))
 }
 
 #[cfg(test)]

@@ -11,17 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
-
-/// The current time in Unix seconds.
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -381,7 +373,7 @@ impl Authenticator {
         Ok(Principal {
             subject: format!("local:{name}"),
             role,
-            expires: now().saturating_add(600),
+            expires: crate::now_secs().saturating_add(600),
             session_id: None,
         })
     }
@@ -401,7 +393,7 @@ impl Authenticator {
             Some(id) => self.sessions.touch(id)?,
             None => who.expires,
         };
-        (now() < expires).then_some(expires)
+        (crate::now_secs() < expires).then_some(expires)
     }
 }
 
@@ -544,8 +536,20 @@ mod tests {
         assert!(!valid_hash("plaintext"));
         let hash = hashed();
         assert!(!valid_hash(&hash.replace("m=19456", "m=999999999")));
-        let path = std::env::temp_dir().join(format!("qrab-auth-accounts-{}", std::process::id()));
-        std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"accounts":[{"username":"validator","password_hash":hash,"role":"viewer"}]})).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "accounts": [{
+                    "username": "validator",
+                    "password_hash": hash,
+                    "role": "viewer",
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let loaded = Authenticator::default().with_local_accounts(&path).unwrap();
         assert!(loaded.basic_enabled());
         std::fs::write(&path,b"{\"accounts\":[{\"username\":\"oops\",\"password_hash\":\"secret-plaintext\",\"role\":\"viewer\"}]}").unwrap();
@@ -555,15 +559,14 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(!error.contains("secret-plaintext"));
-        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn generated_account_files_load_and_verify() {
         let file = account_file("validator", Role::Admin, "test-password").unwrap();
-        let path = std::env::temp_dir().join(format!("qrab-auth-generated-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
         std::fs::write(&path, &file).unwrap();
         let loaded = Authenticator::default().with_local_accounts(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
         let account = &loaded.local_accounts[0];
         assert_eq!(
             (account.username.as_str(), account.role),

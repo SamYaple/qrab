@@ -1,6 +1,18 @@
 //! Native UEFI BootOptions and BootNext through the guest EFI runtime API.
 //! Device bootindex values are not firmware Boot#### references.
-use super::*;
+use crate::{
+    AppState, Failure, READ_TIMEOUT, Resource, act, action_body, admin, bounded, collection, link,
+    principal, rfc3339,
+};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use manager::pod;
+use serde_json::{Value, json};
 
 pub(super) const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
 pub(super) fn routes() -> Router<AppState> {
@@ -15,7 +27,7 @@ async fn snapshot(app: &AppState) -> Result<pod::BootSnapshot, Failure> {
 }
 pub(super) fn system_boot(snapshot: &pod::BootSnapshot) -> Value {
     let s = &snapshot.state;
-    let mut value = json!({"BootOptions":link(OPTIONS)});
+    let mut value = json!({"BootOptions": link(OPTIONS)});
     if s.efi_runtime_available {
         value["BootOrder"] = json!(s.boot_order);
         value["BootNext"] = json!(s.boot_next);
@@ -38,18 +50,29 @@ pub(super) fn system_boot(snapshot: &pod::BootSnapshot) -> Value {
 /// Whether the guest's EFI runtime answered, and when: the system's
 /// `Oem.Qrab.Boot`, since the standard `Boot` object has no `Oem`.
 pub(super) fn oem(snapshot: &pod::BootSnapshot) -> Value {
-    json!({"EfiRuntimeAvailable":snapshot.state.efi_runtime_available,
-        "Observed":rfc3339(snapshot.observed_unix_ms)})
+    json!({
+        "EfiRuntimeAvailable": snapshot.state.efi_runtime_available,
+        "Observed": rfc3339(snapshot.observed_unix_ms),
+    })
 }
 fn resource(option: &pod::BootOption) -> Value {
-    json!({"@odata.id":format!("{OPTIONS}/{}",option.reference),"@odata.type":"#BootOption.v1_0_6.BootOption",
-        "Id":option.reference,"Name":format!("UEFI {}",option.reference),"BootOptionReference":option.reference,
-        "DisplayName":option.description,"BootOptionEnabled":option.active})
+    json!({
+        "@odata.id": format!("{OPTIONS}/{}", option.reference),
+        "@odata.type": "#BootOption.v1_0_6.BootOption",
+        "Id": option.reference,
+        "Name": format!("UEFI {}", option.reference),
+        "BootOptionReference": option.reference,
+        "DisplayName": option.description,
+        "BootOptionEnabled": option.active,
+    })
 }
-async fn options(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn options(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let snapshot = snapshot(&app).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         OPTIONS,
         "BootOptionCollection",
         "UEFI boot options",
@@ -65,7 +88,7 @@ async fn option(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     snapshot(&app)
         .await?
@@ -74,7 +97,7 @@ async fn option(
         .iter()
         .find(|o| o.reference == id)
         .map(resource)
-        .map(Json)
+        .map(Resource)
         .ok_or_else(Failure::not_found)
 }
 fn property_error(message: impl Into<String>) -> Failure {

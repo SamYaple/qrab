@@ -27,33 +27,7 @@ pub struct Fixture {
     pub app: AppState,
     pub receiver: Option<manager::pod::ControlReceiver>,
     pub config: manager::pod::Config,
-    pub _dir: tempfile_dir::Dir,
-}
-
-/// A tiny tempdir so the test needs no extra dependency.
-pub mod tempfile_dir {
-    pub struct Dir(pub std::path::PathBuf);
-    impl Dir {
-        pub fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "qrab-redfish-{}-{}",
-                std::process::id(),
-                uuid_like()
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    fn uuid_like() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    }
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    pub _dir: tempfile::TempDir,
 }
 
 /// The local accounts ADMIN and VIEWER, both with PASSWORD, hashed once per
@@ -139,9 +113,9 @@ pub async fn basic_call(
 }
 
 pub fn fixture() -> Fixture {
-    let dir = tempfile_dir::Dir::new();
+    let dir = tempfile::tempdir().unwrap();
     let config: manager::pod::Config = serde_json::from_value(json!({
-        "name":"redfish-vm","kernel":"/unused","cpus":2,"memory_mib":1536,"runtime_dir":dir.0,
+        "name":"redfish-vm","kernel":"/unused","cpus":2,"memory_mib":1536,"runtime_dir":dir.path(),
         "state_id":STATE_ID,
         "iscsi_disks":[{"id":"root","portal":PORTAL,"target":"iqn.2026-11.dev.qrab:qrab.test.disk",
             "initiator_name":"iqn.2026-11.dev.qrab:qrab.vm.x","username":"chap-user",
@@ -150,7 +124,7 @@ pub fn fixture() -> Fixture {
     .unwrap();
     let (control, receiver) =
         manager::pod::control_channel_for(&config, manager::pod::Deployment::default());
-    let accounts = dir.0.join("accounts.json");
+    let accounts = dir.path().join("accounts.json");
     std::fs::write(&accounts, accounts_file()).unwrap();
     let authenticator = auth::Authenticator::default();
     let authenticator = authenticator.with_local_accounts(&accounts).unwrap();

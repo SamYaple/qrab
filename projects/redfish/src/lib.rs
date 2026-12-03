@@ -38,8 +38,8 @@ use tokio::sync::Semaphore;
 
 /// A resource response attaches its schema link before serialization. This
 /// avoids buffering or reparsing response bodies (including streaming bodies).
-pub struct Json<T>(pub T);
-impl IntoResponse for Json<Value> {
+pub struct Resource<T>(pub T);
+impl IntoResponse for Resource<Value> {
     fn into_response(self) -> Response {
         let schema = self
             .0
@@ -202,18 +202,24 @@ impl Failure {
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let id = format!("{REGISTRY}.{}", self.message_id);
-        let body = json!({"error":{
-            "code": if self.status.is_server_error() { format!("{REGISTRY}.GeneralError") } else { id.clone() },
-            "message": self.message,
-            "@Message.ExtendedInfo": [{
-                "@odata.type": "#Message.v1_2_0.Message",
-                "MessageId": id,
-                "Message": self.message,
-                "Severity": "Critical",
-                "Resolution": self.resolution,
-            }],
-        }});
-        let mut response = (self.status, Json(body)).into_response();
+        let body = json!({
+            "error": {
+                "code": if self.status.is_server_error() {
+                    format!("{REGISTRY}.GeneralError")
+                } else {
+                    id.clone()
+                },
+                "message": self.message,
+                "@Message.ExtendedInfo": [{
+                    "@odata.type": "#Message.v1_2_0.Message",
+                    "MessageId": id,
+                    "Message": self.message,
+                    "Severity": "Critical",
+                    "Resolution": self.resolution,
+                }],
+            },
+        });
+        let mut response = (self.status, Resource(body)).into_response();
         if let Some(seconds) = self.retry_after {
             response
                 .headers_mut()
@@ -477,7 +483,7 @@ fn has_credentials(headers: &HeaderMap) -> bool {
 }
 
 fn link(path: &str) -> Value {
-    json!({ "@odata.id": path })
+    json!({"@odata.id": path})
 }
 
 fn collection(path: &str, kind: &str, name: &str, members: Vec<Value>) -> Value {
@@ -490,17 +496,20 @@ fn collection(path: &str, kind: &str, name: &str, members: Vec<Value>) -> Value 
     })
 }
 
-async fn versions(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn versions(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     if !app.auth.public_discovery() || has_credentials(&headers) {
         principal(&app, &headers).await?;
     }
-    Ok(Json(json!({"v1": "/redfish/v1/"})))
+    Ok(Resource(json!({"v1": "/redfish/v1/"})))
 }
 
 async fn service_root(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = if app.auth.public_discovery() && !has_credentials(&headers) {
         None
     } else {
@@ -521,14 +530,14 @@ async fn service_root(
         "TelemetryService": link(telemetry::SERVICE),
         "SessionService": link("/redfish/v1/SessionService"),
         "AccountService": link("/redfish/v1/AccountService"),
-        "Links": {"Sessions":link("/redfish/v1/SessionService/Sessions")},
+        "Links": {"Sessions": link("/redfish/v1/SessionService/Sessions")},
     });
     if let Some(who) = who
         && let Some(uuid) = vm_uuid(&app, &who).await
     {
         root["UUID"] = json!(uuid);
     }
-    Ok(Json(root))
+    Ok(Resource(root))
 }
 
 /// The VM's immutable identity (its state ID) is admin-only.
@@ -551,9 +560,12 @@ fn admin_uuid(view: &pod::ConfigView, who: &Principal) -> Option<String> {
         .then_some(id)
 }
 
-async fn systems(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn systems(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         "/redfish/v1/Systems",
         "ComputerSystemCollection",
         "Computer System Collection",
@@ -583,7 +595,10 @@ pub fn power(status: Option<&pod::Status>) -> (Value, &'static str, &'static str
     }
 }
 
-async fn system(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn system(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     let who = principal(&app, &headers).await?;
     // Every manager and guest read is bounded and run concurrently, so a
     // stalled manager or guest agent costs at most one bound per phase.
@@ -599,7 +614,10 @@ async fn system(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<
     // tell it fails, rather than answering a null PowerState.
     let status = status.ok_or_else(|| Failure::unavailable("The VM's status is unavailable."))?;
     let (power_state, state, health) = power(Some(&status));
-    let status_object = json!({"State": state, "Health": health});
+    let status_object = json!({
+        "State": state,
+        "Health": health,
+    });
     let (cpus, memory_mib) = inventory::size(&view);
     let mut system = json!({
         "@odata.id": SYSTEM,
@@ -613,7 +631,7 @@ async fn system(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<
         "Status": status_object,
         "ProcessorSummary": {"LogicalProcessorCount": cpus},
         "MemorySummary": {"TotalSystemMemoryGiB": memory_mib as f64 / 1024.0},
-        "Boot":{"BootOptions":link(boot::OPTIONS)},
+        "Boot": {"BootOptions": link(boot::OPTIONS)},
         "Processors": link(&format!("{SYSTEM}/Processors")),
         "Memory": link(&format!("{SYSTEM}/Memory")),
         "EthernetInterfaces": link(&format!("{SYSTEM}/EthernetInterfaces")),
@@ -631,7 +649,10 @@ async fn system(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<
                 "#QrabComputerSystem.Update": {"target": UPDATE_TARGET},
             },
         },
-        "Links": {"ManagedBy": [link(MANAGER)], "Chassis": [link(inventory::CHASSIS)]},
+        "Links": {
+            "ManagedBy": [link(MANAGER)],
+            "Chassis": [link(inventory::CHASSIS)],
+        },
     });
     if let Some(hardware) = hardware {
         system["ProcessorSummary"]["Count"] = json!(hardware.processors.len());
@@ -671,16 +692,18 @@ async fn system(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<
         Role::Admin => view,
         Role::Viewer => view.redacted(),
     };
-    system["Oem"] = json!({"Qrab": {
-        "@odata.type": "#QrabComputerSystem.v1_0_0.QrabComputerSystem",
-        "Configuration": view,
-        "GuestAgent": agent,
-        "Metrics": link(telemetry::METRICS),
-    }});
+    system["Oem"] = json!({
+        "Qrab": {
+            "@odata.type": "#QrabComputerSystem.v1_0_0.QrabComputerSystem",
+            "Configuration": view,
+            "GuestAgent": agent,
+            "Metrics": link(telemetry::METRICS),
+        },
+    });
     if let Some(boot) = boot_oem {
         system["Oem"]["Qrab"]["Boot"] = boot;
     }
-    Ok(Json(system))
+    Ok(Resource(system))
 }
 
 /// Bound on each manager-local read behind a Systems/1 read (configuration,
@@ -905,7 +928,7 @@ async fn agent_freeze(
     State(app): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = admin(&app, &headers).await?;
     let mountpoints = string_list(&action_body(&body)?, "Mountpoints")?;
     let result = act(&app, app.control.agent_freeze(mountpoints)).await;
@@ -914,7 +937,7 @@ async fn agent_freeze(
         who.subject,
         result.is_ok()
     );
-    Ok(Json(
+    Ok(Resource(
         json!({"FrozenFilesystems": result.map_err(agent_failure)?}),
     ))
 }
@@ -923,7 +946,7 @@ async fn agent_thaw(
     State(app): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = admin(&app, &headers).await?;
     action_body(&body)?;
     let result = act(&app, app.control.agent_thaw()).await;
@@ -932,7 +955,7 @@ async fn agent_thaw(
         who.subject,
         result.is_ok()
     );
-    Ok(Json(
+    Ok(Resource(
         json!({"ThawedFilesystems": result.map_err(agent_failure)?}),
     ))
 }
@@ -941,7 +964,7 @@ async fn agent_update(
     State(app): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = admin(&app, &headers).await?;
     let args = string_list(&action_body(&body)?, "Args")?.unwrap_or_default();
     let result = act(&app, app.control.agent_update_trigger(args)).await;
@@ -951,7 +974,7 @@ async fn agent_update(
         result.is_ok()
     );
     let status = result.map_err(agent_failure)?;
-    Ok(Json(json!({"Update": status})))
+    Ok(Resource(json!({"Update": status})))
 }
 
 async fn reset(
@@ -998,9 +1021,12 @@ async fn reset(
         .map_err(|error| Failure::vm(&error, "The VM did not complete the reset."))
 }
 
-async fn managers(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Failure> {
+async fn managers(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
-    Ok(Json(collection(
+    Ok(Resource(collection(
         "/redfish/v1/Managers",
         "ManagerCollection",
         "Manager Collection",
@@ -1011,7 +1037,7 @@ async fn managers(State(app): State<AppState>, headers: HeaderMap) -> Result<Jso
 async fn manager_resource(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let probe = bounded(&app, MANAGER_READ_TIMEOUT, app.control.probe(false));
     let health = if probe.await.is_some() {
@@ -1019,27 +1045,38 @@ async fn manager_resource(
     } else {
         "Warning"
     };
-    Ok(Json(json!({
+    Ok(Resource(json!({
         "@odata.id": MANAGER,
         "@odata.type": "#Manager.v1_19_0.Manager",
         "Id": "1",
         "Name": "qrab VM manager",
         "ManagerType": "BMC",
         "FirmwareVersion": env!("CARGO_PKG_VERSION"),
-        "Status": {"State": "Enabled", "Health": health},
+        "Status": {
+            "State": "Enabled",
+            "Health": health,
+        },
         "LogServices": link("/redfish/v1/Managers/1/LogServices"),
-        "Oem":{"Qrab":{"@odata.type":"#QrabManager.v1_0_0.QrabManager","Resources":link("/redfish/v1/Managers/1/Oem/Qrab/Resources")}},
-        "Links": {"ManagerForServers": [link(SYSTEM)], "ManagerForChassis": [link(inventory::CHASSIS)]},
+        "Oem": {
+            "Qrab": {
+                "@odata.type": "#QrabManager.v1_0_0.QrabManager",
+                "Resources": link("/redfish/v1/Managers/1/Oem/Qrab/Resources"),
+            },
+        },
+        "Links": {
+            "ManagerForServers": [link(SYSTEM)],
+            "ManagerForChassis": [link(inventory::CHASSIS)],
+        },
     })))
 }
 
 async fn log_services(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let services = vec![link(LOG)];
-    Ok(Json(collection(
+    Ok(Resource(collection(
         "/redfish/v1/Managers/1/LogServices",
         "LogServiceCollection",
         "Log Service Collection",
@@ -1050,10 +1087,10 @@ async fn log_services(
 async fn log_service(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let dropped = app.control.events(None, 1).qmp_dropped;
-    Ok(Json(json!({
+    Ok(Resource(json!({
         "@odata.id": LOG,
         "@odata.type": "#LogService.v1_7_0.LogService",
         "Id": "Events",
@@ -1065,8 +1102,16 @@ async fn log_service(
         "LogEntryType": "OEM",
         "Entries": link(&format!("{LOG}/Entries")),
         // Events QEMU emitted that the manager's QMP client had to discard.
-        "Status": {"State": "Enabled", "Health": if dropped > 0 { "Warning" } else { "OK" }},
-        "Oem": {"Qrab": {"@odata.type": "#QrabLogService.v1_0_0.QrabLogService", "QmpDropped": dropped}},
+        "Status": {
+            "State": "Enabled",
+            "Health": if dropped > 0 { "Warning" } else { "OK" },
+        },
+        "Oem": {
+            "Qrab": {
+                "@odata.type": "#QrabLogService.v1_0_0.QrabLogService",
+                "QmpDropped": dropped,
+            },
+        },
     })))
 }
 
@@ -1157,11 +1202,25 @@ const CLIENT_MEMBERS: [(&str, &[&str]); 7] = [
 /// ```
 /// # use serde_json::json;
 /// let data = json!({
-///     "client": {"host": "198.51.100.7", "service": "50112", "family": "ipv4", "websocket": true},
-///     "server": {"host": "127.0.0.1", "service": "5900", "family": "ipv4", "websocket": false, "auth": "none"},
+///     "client": {
+///         "host": "198.51.100.7",
+///         "service": "50112",
+///         "family": "ipv4",
+///         "websocket": true,
+///     },
+///     "server": {
+///         "host": "127.0.0.1",
+///         "service": "5900",
+///         "family": "ipv4",
+///         "websocket": false,
+///         "auth": "none",
+///     },
 /// });
 /// assert_eq!(qrab_redfish::viewer_data("VNC_CONNECTED", &data), json!({}));
-/// let reset = json!({"guest": false, "reason": "host-qmp-system-reset"});
+/// let reset = json!({
+///     "guest": false,
+///     "reason": "host-qmp-system-reset",
+/// });
 /// assert_eq!(qrab_redfish::viewer_data("RESET", &reset), reset);
 /// ```
 pub fn viewer_data(name: &str, data: &Value) -> Value {
@@ -1182,14 +1241,16 @@ fn oem(event: &VmEvent, epoch: Option<&str>, payload: Payload) -> Value {
         Payload::Included => event.data.clone(),
         Payload::Redacted => viewer_data(&event.event, &event.data),
     };
-    json!({"Qrab": {
-        "@odata.type": "#QrabEvent.v1_0_0.QrabEvent",
-        "Sequence": event.seq,
-        "Epoch": epoch,
-        "Event": event.event,
-        "Data": data,
-        "Truncated": event.truncated,
-    }})
+    json!({
+        "Qrab": {
+            "@odata.type": "#QrabEvent.v1_0_0.QrabEvent",
+            "Sequence": event.seq,
+            "Epoch": epoch,
+            "Event": event.event,
+            "Data": data,
+            "Truncated": event.truncated,
+        },
+    })
 }
 
 /// One `LogEntry` as an admin reads it; `epoch` is the page's
@@ -1216,11 +1277,11 @@ fn log_entry(event: &VmEvent, epoch: Option<&str>, payload: Payload) -> Value {
 async fn log_entries(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = principal(&app, &headers).await?;
     let payload = Payload::for_role(who.role);
     let page = app.control.events(None, pod::EVENT_PAGE_LIMIT);
-    Ok(Json(collection(
+    Ok(Resource(collection(
         &format!("{LOG}/Entries"),
         "LogEntryCollection",
         "QMP event log entries",
@@ -1235,7 +1296,7 @@ async fn log_entry_by_id(
     State(app): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     let who = principal(&app, &headers).await?;
     let seq: u64 = id.parse().map_err(|_| Failure::not_found())?;
     let page = app.control.events(Some(seq.saturating_sub(1)), 1);
@@ -1243,7 +1304,7 @@ async fn log_entry_by_id(
         .first()
         .filter(|event| event.seq == seq)
         .map(|event| {
-            Json(log_entry(
+            Resource(log_entry(
                 event,
                 page.epoch.as_deref(),
                 Payload::for_role(who.role),
@@ -1252,10 +1313,17 @@ async fn log_entry_by_id(
         .ok_or_else(Failure::not_found)
 }
 
+/// The current time in Unix milliseconds: the crate's one reading of the
+/// system clock.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The current time in whole Unix seconds, from `now_ms`.
+pub fn now_secs() -> u64 {
+    now_ms() / 1000
 }
 
 async fn ready(State(app): State<AppState>) -> StatusCode {

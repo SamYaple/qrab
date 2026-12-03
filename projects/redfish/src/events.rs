@@ -1,8 +1,8 @@
 //! The EventService: its resource, the SSE stream with Last-Event-ID and
 //! `after` resume cursors, and its gap and drop notices.
 use crate::{
-    AppState, Failure, Json, LOG, Payload, SYSTEM, auth, auth::Principal, event_time, link, now_ms,
-    oem, principal, rfc3339, sessions::same_owner, severity,
+    AppState, Failure, LOG, Payload, Resource, SYSTEM, auth::Principal, event_time, link, now_ms,
+    now_secs, oem, principal, rfc3339, sessions::same_owner, severity,
 };
 use axum::{
     extract::State,
@@ -91,7 +91,7 @@ impl Drop for Stream {
 pub(crate) async fn event_service(
     State(app): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, Failure> {
+) -> Result<Resource<Value>, Failure> {
     principal(&app, &headers).await?;
     let value = json!({
         "@odata.id": "/redfish/v1/EventService",
@@ -100,11 +100,16 @@ pub(crate) async fn event_service(
         "Name": "Event Service",
         "ServiceEnabled": true,
         "ServerSentEventUri": "/redfish/v1/EventService/SSE",
-        "EventFormatTypes":["Event"],"RegistryPrefixes":["Qrab"],
-        "ResourceTypes":["ComputerSystem"],"Severities":["OK","Warning","Critical"],
-        "Status": {"State": "Enabled", "Health": "OK"},
+        "EventFormatTypes": ["Event"],
+        "RegistryPrefixes": ["Qrab"],
+        "ResourceTypes": ["ComputerSystem"],
+        "Severities": ["OK", "Warning", "Critical"],
+        "Status": {
+            "State": "Enabled",
+            "Health": "OK",
+        },
     });
-    Ok(Json(value))
+    Ok(Resource(value))
 }
 
 /// An `Event` envelope around one `EventRecord`.
@@ -511,7 +516,7 @@ pub fn resume_cursor(
 /// opened with a session keeps the session in use, so the session does not
 /// idle out while the stream is open; the stream ends when the session is
 /// deleted or reaches its absolute limit
-/// ([`auth::Authenticator::stream_expiry`]).
+/// ([`crate::auth::Authenticator::stream_expiry`]).
 ///
 /// Only QMP events carry an SSE `id` (their [`EventCursor`]). Gap and
 /// QMP-dropped notices omit it, so the client's Last-Event-ID stays the last
@@ -533,7 +538,7 @@ pub(crate) async fn sse(
     let cursor = resume.unwrap_or_else(|| EventCursor::latest(&app.control.events(None, 1)));
     let expires = app.auth.stream_expiry(&who).unwrap_or_default();
     let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(expires.saturating_sub(auth::now()));
+        tokio::time::Instant::now() + Duration::from_secs(expires.saturating_sub(now_secs()));
     let state = (
         app,
         cursor,

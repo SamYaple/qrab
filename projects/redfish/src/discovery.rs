@@ -133,9 +133,18 @@ async fn odata(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<V
 
 fn service_document() -> Value {
     let top_level = TOP_LEVEL.iter();
-    json!({"@odata.context":METADATA,"value":top_level.map(|(name,_,url)| {
-        json!({"name":name,"kind":"Singleton","url":url})
-    }).collect::<Vec<_>>()})
+    json!({
+        "@odata.context": METADATA,
+        "value": top_level
+            .map(|(name, _, url)| {
+                json!({
+                    "name": name,
+                    "kind": "Singleton",
+                    "url": url,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
 }
 
 fn metadata_document() -> &'static str {
