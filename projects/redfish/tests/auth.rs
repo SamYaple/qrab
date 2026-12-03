@@ -66,7 +66,7 @@ async fn revoked_session_closes_an_already_admitted_idle_event_stream() {
         .await
         .expect("revoked idle SSE must close promptly")
         .unwrap();
-    assert_eq!(fixture.app.streams.available_permits(), 2);
+    assert_eq!(fixture.app.streams.available(), 2);
 }
 
 #[tokio::test]
@@ -496,4 +496,29 @@ async fn a_body_after_its_headers_leaves_the_connection_usable() {
         "the connection closed after the first answer"
     );
     server.abort();
+}
+
+/// One account may hold only its share of the sessions; the other accounts
+/// keep theirs.
+#[tokio::test]
+async fn one_account_holds_at_most_its_share_of_sessions() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    // One sign-in at a time: a password check that waits for a slot gets 503
+    // if the checks ahead of it take too long, as they can on a busy machine.
+    let mut held = Vec::new();
+    for _ in 0..qrab_redfish::sessions::ACCOUNT_CAPACITY {
+        held.push(session(app, VIEWER).await);
+    }
+    let body = json!({"UserName": VIEWER, "Password": PASSWORD}).to_string();
+    let path = "/redfish/v1/SessionService/Sessions";
+    let (status, _, refused) = call(app, "POST", path, None, &body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_error(&refused, "ServiceTemporarilyUnavailable");
+    login(app, ADMIN).await;
+    // Ending one of its sessions frees its place.
+    let (token, location) = held.pop().unwrap();
+    let (status, _) = session_call(app, "DELETE", &location, &token).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    login(app, VIEWER).await;
 }

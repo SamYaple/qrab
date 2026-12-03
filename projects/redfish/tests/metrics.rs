@@ -291,3 +291,88 @@ async fn metrics_listener_serves_only_metrics_and_the_api_never_does() {
         assert_error(&body, "ResourceNotFound");
     }
 }
+
+/// Only scrapes addressed to localhost or an IP address are answered: a page
+/// that a browser loaded from another name later pointed at this machine
+/// still sends that name.
+#[tokio::test]
+async fn metrics_answer_only_scrapes_addressed_to_localhost_or_an_ip_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut fixture = fixture();
+    fixture.receiver = None; // Collection fails fast.
+    let scrape_at = |uri: &str, hosts: &[&str]| {
+        let mut request = Request::builder().uri(uri);
+        for host in hosts {
+            request = request.header("host", *host);
+        }
+        qrab_redfish::metrics_router(fixture.app.clone())
+            .oneshot(request.body(Body::empty()).unwrap())
+    };
+    for host in [
+        "localhost",
+        "LocalHost:9181",
+        "127.0.0.1:9181",
+        "10.244.1.5:9181",
+        "[::1]:9181",
+        "[fd00::5]:9181",
+    ] {
+        let response = scrape_at("/metrics", &[host]).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{host}");
+    }
+    for hosts in [
+        &["rebound.example"][..],
+        &["rebound.example:9181"],
+        &["localhost.rebound.example:9181"],
+        &["127.0.0.1.rebound.example"],
+        &["viewer@127.0.0.1:9181"],
+        &["127.0.0.1:9181", "rebound.example:9181"],
+    ] {
+        let response = scrape_at("/metrics", hosts).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::MISDIRECTED_REQUEST,
+            "{hosts:?}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("qrab_vm"));
+    }
+    // An absolute request target names its host as Host does.
+    let foreign = scrape_at("http://rebound.example:9181/metrics", &["127.0.0.1"]);
+    assert_eq!(
+        foreign.await.unwrap().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    let local = scrape_at("http://127.0.0.1:9181/metrics", &[]);
+    assert_eq!(local.await.unwrap().status(), StatusCode::OK);
+
+    // On a listener, its own address and localhost are answered.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let metrics = qrab_redfish::metrics_router(fixture.app.clone());
+    let limits = qrab_redfish::local::Limits::default();
+    tokio::spawn(qrab_redfish::local::serve(
+        listener,
+        metrics,
+        limits,
+        std::future::pending(),
+    ));
+    let port = address.port();
+    for (host, status) in [
+        (address.to_string(), "200"),
+        (format!("localhost:{port}"), "200"),
+        (format!("rebound.example:{port}"), "421"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let status_line = response.lines().next().unwrap_or_default();
+        assert!(
+            status_line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{host}: {status_line}"
+        );
+    }
+}

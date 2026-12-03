@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use manager::pod;
+use qrab_redfish::local::serve;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, watch};
 
@@ -60,7 +61,7 @@ async fn main() -> Result<()> {
         auth: Arc::new(auth),
         control: pod::Backend::Socket(remote.clone()),
         manager_calls: Arc::new(Semaphore::new(qrab_redfish::MANAGER_CALLS)),
-        streams: Arc::new(Semaphore::new(8)),
+        streams: Arc::new(qrab_redfish::Streams::new(qrab_redfish::STREAMS)),
         requests: Arc::new(Semaphore::new(32)),
         exporter: Default::default(),
     };
@@ -72,17 +73,15 @@ async fn main() -> Result<()> {
     let shutdown = |mut stopped: watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|v| *v).await;
     };
-    let api = axum::serve(listener, app).with_graceful_shutdown(shutdown(stopped.clone()));
+    // Every listener bounds its connections and the time their request
+    // headers may take.
+    let limits = qrab_redfish::local::Limits::default();
+    let api = serve(listener, app, limits, shutdown(stopped.clone()));
     let metrics_stopped = stopped.clone();
-    let exporter =
-        axum::serve(metrics_listener, metrics).with_graceful_shutdown(shutdown(metrics_stopped));
-    // Any listener failing ends the service; all drain on SIGTERM.
+    let exporter = serve(metrics_listener, metrics, limits, shutdown(metrics_stopped));
+    // All listeners drain on SIGTERM.
     let server = async move {
-        tokio::try_join!(
-            std::future::IntoFuture::into_future(api),
-            std::future::IntoFuture::into_future(exporter)
-        )
-        .map(|_| ())
+        tokio::join!(api, exporter);
     };
     let mut server = std::pin::pin!(server);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -95,7 +94,7 @@ async fn main() -> Result<()> {
         config.local_accounts_file.is_some()
     );
     tokio::select! {
-        result=&mut server => result?,
+        () = &mut server => {}
         () = remote.mirror() => unreachable!("the event mirror never returns"),
         _ = async { tokio::select! {_=term.recv()=>{}, _=interrupt.recv()=>{}} } => {
             // Exit 0 promptly: an orderly stop.

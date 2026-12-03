@@ -1,5 +1,6 @@
 //! Prometheus text exposition of viewer-level VM metrics on a separate,
 //! unauthenticated listener. Scrapes within [`WINDOW`] share one collection.
+//! Only scrapes addressed to localhost or an IP address are answered.
 use super::*;
 use std::fmt::Write as _;
 use tokio::time::Instant;
@@ -331,12 +332,68 @@ async fn scrape(State(app): State<AppState>) -> Response {
         .into_response()
 }
 
-/// The metrics listener's whole surface: `GET /metrics`, nothing else.
+/// Whether a scrape addressed to `host` (`host[:port]`, as `Host` carries
+/// it) is answered: one naming `localhost` or an IP address, or no host at
+/// all. Any other DNS name is refused, so a web page that a browser loaded
+/// from a name later pointed at this machine (DNS rebinding) cannot read
+/// the metrics: the browser still sends the page's name.
+///
+/// ```
+/// use qrab_redfish::prometheus::local_host;
+/// for host in ["localhost:9181", "LOCALHOST", "127.0.0.1:9181", "10.244.1.5", "[::1]:9181", ""] {
+///     assert!(local_host(host), "{host}");
+/// }
+/// for host in ["vm.example:9181", "localhost.example", "127.0.0.1.example", "[::1", "a@localhost"] {
+///     assert!(!local_host(host), "{host}");
+/// }
+/// ```
+pub fn local_host(host: &str) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let name = authority.host();
+    !host.contains('@')
+        && (name.eq_ignore_ascii_case("localhost")
+            || name.parse::<std::net::Ipv4Addr>().is_ok()
+            || name
+                .strip_prefix('[')
+                .and_then(|name| name.strip_suffix(']'))
+                .is_some_and(|name| name.parse::<std::net::Ipv6Addr>().is_ok()))
+}
+
+/// Refuse a scrape that names a host [`local_host`] does not allow, in a
+/// `Host` header or in an absolute request target.
+async fn local_hosts_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let local = hosts.all(|host| host.to_str().is_ok_and(local_host))
+        && request
+            .uri()
+            .authority()
+            .is_none_or(|authority| local_host(authority.as_str()));
+    if !local {
+        return (
+            StatusCode::MISDIRECTED_REQUEST,
+            "scrape localhost or an IP address\n",
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// The metrics listener's whole surface: `GET /metrics`, nothing else, for
+/// scrapes addressed to a host that [`local_host`] allows.
 pub fn router(app: AppState) -> Router {
     Router::new()
         .route(PATH, get(scrape))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .method_not_allowed_fallback(|| async { StatusCode::METHOD_NOT_ALLOWED })
+        .layer(axum::middleware::from_fn(local_hosts_only))
         .with_state(app)
 }
 

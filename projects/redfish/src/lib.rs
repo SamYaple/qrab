@@ -24,8 +24,8 @@ use axum::{
     routing::get,
 };
 pub use events::{
-    DROPPED_MESSAGE, EventCursor, MISSED_MESSAGE, event_json, missed_event_json,
-    qmp_dropped_event_json, resume_cursor, sequence_restarted_event_json,
+    ACCOUNT_STREAMS, DROPPED_MESSAGE, EventCursor, MISSED_MESSAGE, STREAMS, Streams, event_json,
+    missed_event_json, qmp_dropped_event_json, resume_cursor, sequence_restarted_event_json,
 };
 pub(crate) use events::{event_service, sse};
 use manager::pod;
@@ -103,7 +103,8 @@ pub struct AppState {
     pub control: pod::Backend,
     /// [`MANAGER_CALLS`] slots, one held by each call to `control`.
     pub manager_calls: Arc<Semaphore>,
-    pub streams: Arc<Semaphore>,
+    /// The open event streams, in all and for each account.
+    pub streams: Arc<Streams>,
     /// Shared admission held until the response body ends or is dropped.
     pub requests: Arc<Semaphore>,
     /// Coalesced Prometheus collection for [`metrics_router`].

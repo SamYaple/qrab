@@ -560,6 +560,8 @@ dependencies = [
  "base64",
  "futures-util",
  "getrandom",
+ "hyper",
+ "hyper-util",
  "qrab-manager",
  "qrab-qapi-protocol",
  "rustix",

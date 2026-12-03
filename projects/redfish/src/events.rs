@@ -1,8 +1,8 @@
 //! The EventService: its resource, the SSE stream with Last-Event-ID and
 //! `after` resume cursors, and its gap and drop notices.
 use crate::{
-    AppState, Failure, Json, LOG, Payload, SYSTEM, auth, event_time, link, now_ms, oem, principal,
-    rfc3339, severity,
+    AppState, Failure, Json, LOG, Payload, SYSTEM, auth, auth::Principal, event_time, link, now_ms,
+    oem, principal, rfc3339, sessions::same_owner, severity,
 };
 use axum::{
     extract::State,
@@ -14,7 +14,79 @@ use axum::{
 };
 use manager::pod::{self, VmEvent};
 use serde_json::{Value, json};
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+/// The event streams served at once.
+pub const STREAMS: usize = 8;
+/// The event streams one account may hold at once, half of [`STREAMS`]: one
+/// account's streams leave the other accounts theirs, and a user's browser
+/// tabs, each with a stream of its own, fit within the share.
+pub const ACCOUNT_STREAMS: usize = STREAMS / 2;
+
+/// The open event streams: at most a limit in all, and [`ACCOUNT_STREAMS`]
+/// for any one account, whichever credential opened them.
+pub struct Streams {
+    limit: usize,
+    /// Who opened each open stream.
+    open: Mutex<Vec<Principal>>,
+}
+
+impl Streams {
+    /// At most `limit` streams in all.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            open: Mutex::default(),
+        }
+    }
+
+    /// How many more streams may open in all.
+    pub fn available(&self) -> usize {
+        self.limit.saturating_sub(self.held().len())
+    }
+
+    fn held(&self) -> MutexGuard<'_, Vec<Principal>> {
+        // Its updates cannot panic halfway, so a poisoned lock is still sound.
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Admit a stream for `who`, until the returned [`Stream`] is dropped.
+    fn admit(self: &Arc<Self>, who: &Principal) -> Result<Stream, Failure> {
+        let mut open = self.held();
+        if open.iter().filter(|held| same_owner(held, who)).count() >= ACCOUNT_STREAMS {
+            return Err(Failure::unavailable(
+                "Too many event streams are open for this account.",
+            ));
+        }
+        if open.len() >= self.limit {
+            return Err(Failure::unavailable("Too many event streams are open."));
+        }
+        open.push(who.clone());
+        Ok(Stream {
+            streams: self.clone(),
+            who: who.clone(),
+        })
+    }
+}
+
+/// One admitted stream's place among the [`Streams`].
+struct Stream {
+    streams: Arc<Streams>,
+    who: Principal,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut open = self.streams.held();
+        if let Some(index) = open.iter().position(|held| same_owner(held, &self.who)) {
+            open.swap_remove(index);
+        }
+    }
+}
 
 pub(crate) async fn event_service(
     State(app): State<AppState>,
@@ -456,11 +528,7 @@ pub(crate) async fn sse(
 ) -> Result<Response, Failure> {
     let who = principal(&app, &headers).await?;
     let resume = resume_cursor(&headers, query.as_deref())?;
-    let permit = app
-        .streams
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Failure::unavailable("Too many event streams are open."))?;
+    let permit = app.streams.admit(&who)?;
     let payload = Payload::for_role(who.role);
     let cursor = resume.unwrap_or_else(|| EventCursor::latest(&app.control.events(None, 1)));
     let expires = app.auth.stream_expiry(&who).unwrap_or_default();
@@ -525,4 +593,51 @@ pub(crate) async fn sse(
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(name: &str) -> Principal {
+        Principal {
+            subject: format!("local:{name}"),
+            ..crate::sessions::tests::user()
+        }
+    }
+
+    #[test]
+    fn streams_are_bounded_in_all_and_for_each_account() {
+        let streams = Arc::new(Streams::new(STREAMS));
+        let refusal = |name: &str| streams.admit(&account(name)).err().expect("refused");
+        let mut held = Vec::new();
+        let mut shares_full = Vec::new();
+        // Each account fills its share and no more; the others keep theirs.
+        for n in 0..STREAMS / ACCOUNT_STREAMS {
+            let name = n.to_string();
+            for _ in 0..ACCOUNT_STREAMS {
+                held.push(streams.admit(&account(&name)).unwrap());
+            }
+            shares_full.push(refusal(&name));
+        }
+        assert_eq!(streams.available(), 0);
+        let full = refusal("other");
+        assert_eq!(full.message, "Too many event streams are open.");
+        for share_full in shares_full {
+            assert_eq!(
+                share_full.message,
+                "Too many event streams are open for this account."
+            );
+            assert_eq!(
+                (share_full.status, share_full.message_id),
+                (full.status, full.message_id)
+            );
+        }
+        // A closed stream's place is free for any account.
+        held.swap_remove(0);
+        assert_eq!(streams.available(), 1);
+        held.push(streams.admit(&account("other")).unwrap());
+        drop(held);
+        assert_eq!(streams.available(), STREAMS);
+    }
 }

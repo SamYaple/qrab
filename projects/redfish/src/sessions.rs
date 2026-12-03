@@ -28,7 +28,11 @@ pub const COLLECTION: &str = "/redfish/v1/SessionService/Sessions";
 const TIMEOUT: u64 = 600;
 /// Seconds a local account's session lasts at most, by default.
 const LIFETIME: u64 = 86400;
-const CAPACITY: usize = 64;
+/// The sessions held at once.
+pub const CAPACITY: usize = 64;
+/// The sessions one account may hold at once, a quarter of [`CAPACITY`]: one
+/// account's sessions leave the other accounts theirs.
+pub const ACCOUNT_CAPACITY: usize = CAPACITY / 4;
 
 pub(crate) struct Store {
     map: Mutex<HashMap<[u8; 32], Session>>,
@@ -79,6 +83,15 @@ impl Store {
             .lock()
             .map_err(|_| Failure::unavailable("Session store unavailable."))?;
         map.retain(|_, s| s.valid());
+        let held = map
+            .values()
+            .filter(|s| same_owner(&s.principal, &principal))
+            .count();
+        if held >= ACCOUNT_CAPACITY {
+            return Err(Failure::unavailable(
+                "Session capacity reached for this account.",
+            ));
+        }
         if map.len() >= CAPACITY {
             return Err(Failure::unavailable("Session capacity reached."));
         }
@@ -327,7 +340,11 @@ fn user_name(principal: &Principal) -> &str {
         .unwrap_or(&principal.subject)
 }
 
-fn same_owner(a: &Principal, b: &Principal) -> bool {
+/// Whether `a` and `b` act for one account: the same local account, or the
+/// same subject of another credential kind, whichever credential each
+/// presented (a password or a session). Sessions and event streams count
+/// against their account.
+pub(crate) fn same_owner(a: &Principal, b: &Principal) -> bool {
     a.subject == b.subject
 }
 fn json_rejection(error: JsonRejection) -> Failure {
@@ -344,9 +361,10 @@ fn json_rejection(error: JsonRejection) -> Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn user() -> Principal {
+    /// A viewer of the local account `test`.
+    pub(crate) fn user() -> Principal {
         Principal {
             subject: "local:test".into(),
             role: Role::Viewer,
@@ -383,16 +401,37 @@ mod tests {
         );
     }
     #[test]
-    fn idle_and_capacity_are_bounded() {
+    fn idle_capacity_and_each_accounts_share_are_bounded() {
         let store = Store::default();
         let (token, _, _) = store.create(user(), auth::now() + 3600).unwrap();
         for s in store.map.lock().unwrap().values_mut() {
             s.last_used = Instant::now() - s.idle;
         }
         assert!(store.authenticate(&token).is_err());
-        for _ in 0..CAPACITY {
-            store.create(user(), auth::now() + 3600).unwrap();
+        let account = |n: usize| Principal {
+            subject: format!("local:test{n}"),
+            ..user()
+        };
+        let refusal = |who| store.create(who, auth::now() + 3600).unwrap_err();
+        // Each account fills its share and no more; the others keep theirs.
+        let mut shares_full = Vec::new();
+        for n in 0..CAPACITY / ACCOUNT_CAPACITY {
+            for _ in 0..ACCOUNT_CAPACITY {
+                store.create(account(n), auth::now() + 3600).unwrap();
+            }
+            shares_full.push(refusal(account(n)));
         }
-        assert!(store.create(user(), auth::now() + 3600).is_err());
+        let full = refusal(user());
+        assert_eq!(full.message, "Session capacity reached.");
+        for share_full in shares_full {
+            assert_eq!(
+                share_full.message,
+                "Session capacity reached for this account."
+            );
+            assert_eq!(
+                (share_full.status, share_full.message_id),
+                (full.status, full.message_id)
+            );
+        }
     }
 }

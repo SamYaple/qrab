@@ -159,7 +159,7 @@ pub fn fixture() -> Fixture {
             auth: Arc::new(authenticator),
             control: manager::pod::Backend::Local(control),
             manager_calls: Arc::new(Semaphore::new(qrab_redfish::MANAGER_CALLS)),
-            streams: Arc::new(Semaphore::new(2)),
+            streams: Arc::new(qrab_redfish::Streams::new(2)),
             requests: Arc::new(Semaphore::new(32)),
             exporter: Default::default(),
         },

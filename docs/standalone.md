@@ -238,7 +238,9 @@ A session checks the password once: `POST` the name and password to the
 session collection, and send its `X-Auth-Token` with each request. `DELETE`
 its `Location` to end it; otherwise it ends after 10 minutes without a
 request, and a day after it began. An event stream opened with the session
-keeps it in use for as long as the stream is open.
+keeps it in use for as long as the stream is open. An account may hold 16
+sessions at once, of 64 in all; beyond that, Redfish answers 503 until one
+ends.
 
 ```sh
 read -rsp 'Password: ' password; echo
@@ -263,15 +265,21 @@ curl -X POST -H "X-Auth-Token: $TOKEN" -H 'Content-Type: application/json' \
 Changes with Basic credentials must be JSON, and Redfish refuses them from
 a browser, which would send the credentials by itself.
 Redfish also serves the VM's events and their SSE stream, its live metric
-report, the guest agent's actions and boot override.
+report, the guest agent's actions and boot override. An account may keep
+four SSE streams open at once, of eight in all.
 Its Prometheus metrics, on `127.0.0.1:9181` (`QRAB_REDFISH_METRICS_PORT`),
 need no credentials: viewer-level data that every local user can read.
+They answer only requests addressed to `localhost` or an IP address, such as
+`http://127.0.0.1:9181/metrics`, and 421 to any other host name, so a web
+page cannot read them through a name that it points at the host.
 
 Redfish's listeners are plain HTTP on the host's loopback: passwords and
 session tokens cross only that loopback, which other local users can
 connect to but not read. From another machine, forward the port over SSH
 (`ssh -L 8081:127.0.0.1:8081 vm-host`), or put an HTTPS reverse proxy on the
-host in front of `127.0.0.1:8081`.
+host in front of `127.0.0.1:8081`. Each listener serves 64 connections at
+once, and further ones wait. A request's headers must arrive within 10
+seconds, and a connection idle for 10 seconds between requests is closed.
 
 ## Stopping and state
 
@@ -345,6 +353,11 @@ The manager also reads these settings from its environment, which
 - Redfish answers 503 with `Retry-After` to a password: that name has had
   too many wrong passwords, or too many password checks are waiting. Wait
   as long as `Retry-After` says, or sign in once and use a session.
+- Redfish answers 503 without `Retry-After` to a new session: the account
+  already holds 16 sessions. `DELETE` some, or wait 10 minutes for the
+  unused ones to end.
+- A scrape of the Prometheus metrics gets 421: it addressed the host by
+  another name than `localhost`; scrape `127.0.0.1` or `localhost`.
 - `Address already in use`: another process holds a port on the host's
   loopback; change `QRAB_REDFISH_PORT` or `QRAB_REDFISH_METRICS_PORT`.
 - The manager cannot open `/dev/kvm`: see [The VM](#the-vm) for the group,

@@ -18,6 +18,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt", "signal", "net", "time", "sync", "io-util"] }
 qrab-manager = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
+# The listeners' connection limit and header-read timeout, which axum::serve
+# does not set.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 # The account command's password prompt turns terminal echo off.
 rustix = { workspace = true, features = ["termios"] }
 base64 = "0.22"

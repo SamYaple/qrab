@@ -337,7 +337,7 @@ async fn the_after_query_resumes_like_last_event_id_and_the_header_wins() {
             "QueryParameterValueFormatError",
         );
     }
-    assert_eq!(fixture.app.streams.available_permits(), 2);
+    assert_eq!(fixture.app.streams.available(), 2);
 }
 
 #[tokio::test]
@@ -391,18 +391,23 @@ fn short_sessions(lifetime: Duration) -> Fixture {
     fixture
 }
 
-/// Open the SSE stream with the session `token`.
-async fn stream_with(app: &AppState, token: &str) -> axum::body::BodyDataStream {
-    let response = qrab_redfish::router(app.clone())
+/// Request the event stream with one credential header.
+async fn request_stream(app: &AppState, credential: (&str, &str)) -> axum::response::Response {
+    qrab_redfish::router(app.clone())
         .oneshot(
             Request::builder()
                 .uri("/redfish/v1/EventService/SSE")
-                .header("x-auth-token", token)
+                .header(credential.0, credential.1)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Open the SSE stream with the session `token`.
+async fn stream_with(app: &AppState, token: &str) -> axum::body::BodyDataStream {
+    let response = request_stream(app, ("x-auth-token", token)).await;
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().into_data_stream()
 }
@@ -419,7 +424,7 @@ async fn a_stream_keeps_its_session_from_idling_out_until_the_session_is_deleted
         quiet.is_err(),
         "the stream ended or sent something: {quiet:?}"
     );
-    assert_eq!(fixture.app.streams.available_permits(), 1);
+    assert_eq!(fixture.app.streams.available(), 1);
     // The session is still valid, and the stream still delivers.
     assert_eq!(
         session_call(&fixture.app, "GET", &location, &token).await.0,
@@ -439,7 +444,7 @@ async fn a_stream_keeps_its_session_from_idling_out_until_the_session_is_deleted
     })
     .await;
     assert!(ended.is_ok(), "the stream outlived its deleted session");
-    assert_eq!(fixture.app.streams.available_permits(), 2);
+    assert_eq!(fixture.app.streams.available(), 2);
 }
 
 #[tokio::test]
@@ -459,9 +464,48 @@ async fn a_stream_ends_when_its_session_reaches_its_absolute_limit() {
     // counts whole Unix seconds): longer than the session may idle.
     let lasted = opened.elapsed();
     assert!(lasted > IDLE + Duration::from_millis(500), "{lasted:?}");
-    assert_eq!(fixture.app.streams.available_permits(), 2);
+    assert_eq!(fixture.app.streams.available(), 2);
     assert_eq!(
         session_call(&fixture.app, "GET", &location, &token).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Streams opened with a session and with a password count against one
+/// account, which may hold only its share; the other accounts keep theirs.
+#[tokio::test]
+async fn one_account_holds_at_most_its_share_of_event_streams() {
+    let mut fixture = fixture();
+    fixture.app.streams = Arc::new(qrab_redfish::Streams::new(qrab_redfish::STREAMS));
+    let app = &fixture.app;
+    let session = login(app, VIEWER).await;
+    let password = basic(VIEWER, PASSWORD);
+    let credentials = [
+        ("x-auth-token", session.as_str()),
+        ("authorization", password.as_str()),
+    ];
+    let mut held = Vec::new();
+    for n in 0..qrab_redfish::ACCOUNT_STREAMS {
+        let response = request_stream(app, credentials[n % 2]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    for credential in credentials {
+        let response = request_stream(app, credential).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_error(
+            &serde_json::from_slice(&body).unwrap(),
+            "ServiceTemporarilyUnavailable",
+        );
+    }
+    let admin = login(app, ADMIN).await;
+    let response = request_stream(app, ("x-auth-token", &admin)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // A closed stream frees its place.
+    held.pop();
+    let response = request_stream(app, credentials[1]).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
