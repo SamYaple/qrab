@@ -1,0 +1,87 @@
+# Confines the importer's PVC and VolumeSnapshot writes (the CSI backend,
+# src/image_import.rs) to creating the clone sources it renders:
+# image-<image>-g<generation>, with that name derived from its qrab.dev/image
+# and qrab.dev/image-generation labels, component image-source, managed by
+# qrab-image-importer, a single controller ownerReference to the BaseImage
+# <image>-g<generation> and a qrab.dev/owner-uid label equal to that owner's
+# UID. Claims are volumeMode Block with no data source; snapshots snapshot the
+# claim of the same name. Authority rests on the owner and its UID label,
+# never on the name alone. Nothing is updated or deleted: garbage collection
+# removes both with their BaseImage. The operator's own PVC writes are
+# bounded separately (operator/disk-claim-policy.yaml) and never include
+# image sources. Checked live by check-image-source-policy.sh.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: qrab-image-importer-sources
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ['']
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE, DELETE]
+      resources: [persistentvolumeclaims]
+    - apiGroups: [snapshot.storage.k8s.io]
+      apiVersions: ['*']
+      operations: [CREATE, UPDATE, DELETE]
+      resources: [volumesnapshots]
+  matchConditions:
+  - name: qrab-image-importer
+    expression: "request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':qrab-image-importer'"
+  variables:
+  - name: subject
+    expression: "request.operation == 'DELETE' ? oldObject : object"
+  - name: labels
+    expression: "variables.subject.metadata.?labels.orValue({})"
+  - name: owners
+    expression: "variables.subject.metadata.?ownerReferences.orValue([])"
+  - name: image
+    expression: "variables.labels[?'qrab.dev/image'].orValue('')"
+  - name: generation
+    expression: "variables.labels[?'qrab.dev/image-generation'].orValue('')"
+  - name: isSource
+    expression: >-
+      variables.image.matches('^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$') &&
+      variables.generation.matches('^[1-9][0-9]{0,5}$') &&
+      variables.subject.metadata.name == 'image-' + variables.image + '-g' + variables.generation &&
+      size(variables.owners) == 1 &&
+      variables.owners[0].apiVersion == 'qrab.dev/v1alpha1' &&
+      variables.owners[0].kind == 'BaseImage' &&
+      variables.owners[0].?controller.orValue(false) &&
+      variables.owners[0].name == variables.image + '-g' + variables.generation &&
+      variables.labels[?'app.kubernetes.io/component'].orValue('') == 'image-source' &&
+      variables.labels[?'app.kubernetes.io/managed-by'].orValue('') == 'qrab-image-importer' &&
+      variables.labels[?'qrab.dev/owner-uid'].orValue('') == variables.owners[0].uid
+  - name: hasShape
+    expression: >-
+      request.resource.resource == 'persistentvolumeclaims' ?
+        variables.subject.?spec.?volumeMode.orValue('') == 'Block' &&
+        !variables.subject.?spec.?dataSource.hasValue() &&
+        !variables.subject.?spec.?dataSourceRef.hasValue() :
+        variables.subject.?spec.?source.?persistentVolumeClaimName.orValue('') == variables.subject.metadata.name &&
+        !variables.subject.?spec.?source.?volumeSnapshotContentName.hasValue()
+  validations:
+  - expression: "request.operation == 'CREATE'"
+    message: the image importer only creates clone sources; garbage collection removes them with their BaseImage
+  - expression: "variables.isSource"
+    message: >-
+      the image importer may only create image-<image>-g<generation> clone sources named by their
+      qrab.dev/image and qrab.dev/image-generation labels, controller-owned by that BaseImage
+      with a matching qrab.dev/owner-uid label
+  - expression: "variables.hasShape"
+    message: >-
+      image claims are volumeMode Block without a data source, and image snapshots snapshot the
+      image claim of the same name
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: qrab-image-importer-sources
+spec:
+  policyName: qrab-image-importer-sources
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: qrab

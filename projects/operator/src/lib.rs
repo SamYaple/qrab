@@ -3,6 +3,8 @@ pub mod context;
 pub mod controller;
 pub mod csi;
 pub mod image;
+pub mod image_import;
+pub mod image_job;
 pub mod meta;
 pub mod power;
 pub mod provision;

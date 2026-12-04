@@ -19,6 +19,8 @@ const HEALTH_ADDRESS: &str = "127.0.0.1:8081";
 const USAGE: &str = concat!(
     "usage: qrab-operator <",
     "run|",
+    "image-importer|",
+    "image-job|",
     "crd|",
     "image-crd|",
     "dashboard-update-policy>",
@@ -50,6 +52,12 @@ async fn main() -> Result<()> {
             serde_json::to_string_pretty(&qrab_operator::api::dashboard_update_policy())?
         );
         return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("image-job") {
+        return qrab_operator::image_job::main(&args[1..]).await;
+    }
+    if args.as_slice() == ["image-importer"] {
+        return image_importer().await;
     }
     if args.as_slice() == ["run"] {
         return run().await;
@@ -149,6 +157,100 @@ async fn run() -> Result<()> {
     }
     Ok(())
 }
+
+/// `qrab-operator image-importer`: reconciles BaseImages into CSI block PVCs
+/// and snapshots, or into another configured disk backend.
+/// docs/base-images.md describes the import.
+async fn image_importer() -> Result<()> {
+    use qrab_operator::{image::BaseImage, image_import};
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "qrab_operator=info,kube=warn".into()),
+        )
+        .init();
+    let namespace = std::env::var("QRAB_NAMESPACE").unwrap_or_else(|_| "qrab".into());
+    let job_image =
+        std::env::var("QRAB_IMAGE_JOB_IMAGE").context("QRAB_IMAGE_JOB_IMAGE is required")?;
+    ensure!(
+        pinned_repository(&job_image).is_some(),
+        "QRAB_IMAGE_JOB_IMAGE must pin the operator image by digest: <registry>/<path>@sha256:<digest>"
+    );
+    let service_account = std::env::var("QRAB_IMAGE_JOB_SERVICE_ACCOUNT")
+        .unwrap_or_else(|_| image_import::MANAGER.into());
+    // The operator's disk-backend selection: CSI block PVCs and snapshots
+    // unless another backend is selected.
+    let backend = match image_import::CsiImages::from_env(|name| std::env::var(name).ok())
+        .map_err(|e| anyhow::anyhow!(e))?
+    {
+        Some(csi) => {
+            tracing::info!(storage_class=?csi.storage_class, snapshot_class=?csi.snapshot_class, "image backend: CSI");
+            image_import::ImportBackend::Csi(csi)
+        }
+        None => unreachable!("only CSI is built in"),
+    };
+    let client = Client::try_default().await?;
+    let images: Api<BaseImage> = Api::namespaced(client.clone(), &namespace);
+    images
+        .list(&kube::api::ListParams::default().limit(1))
+        .await
+        .context("list BaseImages (install the CRD and RBAC first)")?;
+    let jobs: Api<k8s_openapi::api::batch::v1::Job> = Api::namespaced(client.clone(), &namespace);
+    let importer = Arc::new(image_import::Importer {
+        cluster: Arc::new(image_import::KubeImportCluster::new(client, &namespace)),
+        backend,
+        namespace: namespace.clone(),
+        job_image,
+        service_account,
+    });
+    let controller = Controller::new(images, watcher::Config::default())
+        .owns(
+            jobs,
+            watcher::Config::default().labels("app.kubernetes.io/name=qrab-image-job"),
+        )
+        .run(
+            |image: Arc<BaseImage>, importer: Arc<image_import::Importer>| async move {
+                importer
+                    .reconcile(&image)
+                    .await
+                    .map(kube::runtime::controller::Action::requeue)
+                    .map_err(ImportError)
+            },
+            |_image, error: &ImportError, _| {
+                tracing::warn!(error = %format!("{:#}", error.0), "BaseImage reconcile failed");
+                kube::runtime::controller::Action::requeue(std::time::Duration::from_secs(30))
+            },
+            importer,
+        )
+        .for_each(|result| async move {
+            if let Err(error) = result {
+                tracing::debug!(%error, "image importer event");
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8081").await?;
+    let server = axum::serve(
+        listener,
+        Router::new().route("/healthz", get(|| async { "ok" })),
+    );
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tracing::info!(%namespace, "qrab image importer started");
+    tokio::select! {
+        _ = controller => anyhow::bail!("controller stream ended"),
+        result = server => result.map_err(Into::into),
+        _ = term.recv() => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+struct ImportError(anyhow::Error);
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+impl std::error::Error for ImportError {}
 
 /// `qrab-operator probe-health`: the kubelet's exec probe of the VM
 /// controller. One deadline covers connecting, the request and the status

@@ -1,0 +1,13 @@
+# The generic image importer (docs/base-images.md) with the CSI backend: sealed
+# generations are BaseImage-owned block PVCs and VolumeSnapshots, so it needs
+# only the ServiceAccount qrab-image-importer with its image-pull identity. It
+# carries no site values: the image and QRAB_IMAGE_JOB_IMAGE are
+# registry.example.org placeholders that a site overlay pins.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: qrab
+resources:
+- crd.json
+- rbac.yaml
+- source-policy.yaml
+- deployment.yaml
