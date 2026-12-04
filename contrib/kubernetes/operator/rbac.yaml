@@ -1,0 +1,56 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: qrab-operator
+rules:
+- apiGroups: [qrab.dev]
+  resources: [virtualmachines]
+  verbs: [get, list, watch, patch]
+- apiGroups: [qrab.dev]
+  resources: [virtualmachines/status]
+  verbs: [get, patch, update]
+# CSI disks resolve baseImage through its BaseImage (retired? sealed into
+# which exact snapshot or claim?); read only.
+- apiGroups: [qrab.dev]
+  resources: [baseimages]
+  verbs: [get]
+- apiGroups: ['']
+  resources: [pods, configmaps]
+  verbs: [get, list, watch, create, patch, delete]
+- apiGroups: ['']
+  resources: [pods/resize]
+  verbs: [patch]
+# patch: it makes a dashboard-created state PVC owned by its VM
+# (resources::state_claim_adoption), so the claim goes with the VM.
+# The CSI disk backend (the default) creates each spec.disks claim
+# (<vm>-disk-<id>, volumeMode Block, VM-owned) and patches its storage
+# request to grow it; garbage collection deletes it with the VM. get also
+# reads a base image's source claim (image-<name>-g<generation>). list/watch
+# feed the claim watch (app.kubernetes.io/name=qrab) that maps claim events
+# to their controller VM. disk-claim-policy.yaml confines every write to
+# these shapes.
+- apiGroups: ['']
+  resources: [persistentvolumeclaims]
+  verbs: [get, list, watch, create, patch, delete]
+# The VolumeSnapshot a CSI disk's base image is cloned from
+# (image-<name>-g<generation>); read only.
+- apiGroups: [snapshot.storage.k8s.io]
+  resources: [volumesnapshots]
+  verbs: [get]
+- apiGroups: ['']
+  resources: [serviceaccounts]
+  resourceNames: [qrab-manager]
+  verbs: [use]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: qrab-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: qrab-operator
+subjects:
+- kind: ServiceAccount
+  name: qrab-operator
+  namespace: qrab

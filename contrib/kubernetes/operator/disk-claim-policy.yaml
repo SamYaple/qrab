@@ -1,0 +1,142 @@
+# The operator's RBAC can create, patch and delete any PVC in its namespace.
+# This policy confines those writes to the claims it owns or adopts:
+# - CSI disk claims <vm>-disk-<disk> (src/csi.rs): volumeMode Block, labelled
+#   with their VM, disk and VM UID, and a single controller ownerReference
+#   to that VirtualMachine. Create, grow (update) and delete.
+# - the state claims <vm>-state-<6 hex> of live-migration targets:
+#   component vm-state, volumeMode Filesystem, the same single VM controller.
+#   Create and delete.
+# - adoption of a dashboard-created state claim <vm>-state (managed-by
+#   qrab-dashboard, annotated with its VM name and launch ID, no controller):
+#   an update that only appends the controller ownerReference of that VM.
+#   The operator additionally checks the VM's launch ID and stateVolumeClaim
+#   (resources::state_claim_adoption); admission cannot see the VM.
+# <vm>-disk-<disk> names collide across VMs (a + b-disk-c, a-disk-b + c), so
+# authority rests on the owner and its UID label, never on the name alone,
+# and an update must keep the claim's owner UID, VM and disk unchanged.
+# Hand-made claims, image sources (image-<name>-g<generation>) and every other
+# PVC stay read-only to the operator. The image importer, a separate
+# ServiceAccount, creates the BaseImage-owned image sources of the CSI backend
+# under its own policy (image-importer/base/source-policy.yaml); the operator
+# only reads them, through the exact UID its BaseImage records.
+# Checked live by contrib/kubernetes/operator/check-disk-claim-policy.sh.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: qrab-operator-disk-claims
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ['']
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE, DELETE]
+      resources: [persistentvolumeclaims]
+  matchConditions:
+  - name: qrab-operator
+    expression: "request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':qrab-operator'"
+  variables:
+  # The claim as written (the stored claim for DELETE) and as stored before
+  # the request (the written claim for CREATE).
+  - name: subject
+    expression: "request.operation == 'DELETE' ? oldObject : object"
+  - name: prior
+    expression: "request.operation == 'CREATE' ? object : oldObject"
+  - name: labels
+    expression: "variables.subject.metadata.?labels.orValue({})"
+  - name: owners
+    expression: "variables.subject.metadata.?ownerReferences.orValue([])"
+  - name: priorLabels
+    expression: "variables.prior.metadata.?labels.orValue({})"
+  - name: priorAnnotations
+    expression: "variables.prior.metadata.?annotations.orValue({})"
+  - name: priorOwners
+    expression: "variables.prior.metadata.?ownerReferences.orValue([])"
+  - name: vmOwned
+    expression: >-
+      size(variables.owners) == 1 &&
+      variables.owners[0].apiVersion == 'qrab.dev/v1alpha1' &&
+      variables.owners[0].kind == 'VirtualMachine' &&
+      variables.owners[0].?controller.orValue(false) &&
+      variables.labels[?'app.kubernetes.io/name'].orValue('') == 'qrab' &&
+      variables.labels[?'qrab.dev/owner-uid'].orValue('') == variables.owners[0].uid
+  - name: priorVmOwned
+    expression: >-
+      size(variables.priorOwners) == 1 &&
+      variables.priorOwners[0].apiVersion == 'qrab.dev/v1alpha1' &&
+      variables.priorOwners[0].kind == 'VirtualMachine' &&
+      variables.priorOwners[0].?controller.orValue(false) &&
+      variables.priorLabels[?'app.kubernetes.io/name'].orValue('') == 'qrab' &&
+      variables.priorLabels[?'qrab.dev/owner-uid'].orValue('') == variables.priorOwners[0].uid
+  - name: isDisk
+    expression: >-
+      variables.vmOwned &&
+      variables.labels[?'app.kubernetes.io/component'].orValue('') == 'vm-disk' &&
+      variables.subject.?spec.?volumeMode.orValue('') == 'Block' &&
+      variables.labels[?'qrab.dev/vm'].orValue('') == variables.owners[0].name &&
+      variables.labels[?'qrab.dev/disk'].orValue('').matches('^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$') &&
+      variables.subject.metadata.name == variables.owners[0].name + '-disk-' + variables.labels['qrab.dev/disk']
+  - name: priorIsDisk
+    expression: >-
+      variables.priorVmOwned &&
+      variables.priorLabels[?'app.kubernetes.io/component'].orValue('') == 'vm-disk' &&
+      variables.prior.?spec.?volumeMode.orValue('') == 'Block' &&
+      variables.priorLabels[?'qrab.dev/vm'].orValue('') == variables.priorOwners[0].name &&
+      variables.priorLabels[?'qrab.dev/disk'].orValue('').matches('^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$') &&
+      variables.prior.metadata.name == variables.priorOwners[0].name + '-disk-' + variables.priorLabels['qrab.dev/disk']
+  - name: isState
+    expression: >-
+      variables.vmOwned &&
+      variables.labels[?'app.kubernetes.io/component'].orValue('') == 'vm-state' &&
+      variables.subject.?spec.?volumeMode.orValue('') == 'Filesystem' &&
+      variables.subject.metadata.name.startsWith(variables.owners[0].name + '-state-') &&
+      variables.subject.metadata.name.substring(size(variables.owners[0].name) + 7).matches('^[0-9a-f]{6}$')
+  - name: updatesDisk
+    expression: >-
+      request.operation == 'UPDATE' && variables.priorIsDisk && variables.isDisk &&
+      variables.owners[0].uid == variables.priorOwners[0].uid &&
+      variables.labels['qrab.dev/vm'] == variables.priorLabels['qrab.dev/vm'] &&
+      variables.labels['qrab.dev/disk'] == variables.priorLabels['qrab.dev/disk']
+  - name: adopts
+    expression: >-
+      request.operation == 'UPDATE' &&
+      variables.priorLabels[?'app.kubernetes.io/managed-by'].orValue('') == 'qrab-dashboard' &&
+      variables.priorAnnotations[?'qrab.dev/launch-id'].orValue('').matches('^[0-9a-f]{32}$') &&
+      'qrab.dev/vm' in variables.priorAnnotations &&
+      object.metadata.name == variables.priorAnnotations['qrab.dev/vm'] + '-state' &&
+      !variables.priorOwners.exists(o, o.?controller.orValue(false)) &&
+      variables.labels == variables.priorLabels &&
+      object.metadata.?annotations.orValue({}) == variables.priorAnnotations &&
+      object.spec == oldObject.spec &&
+      size(variables.owners) == size(variables.priorOwners) + 1 &&
+      variables.priorOwners.all(o, o in variables.owners) &&
+      variables.owners.exists_one(o, o.?controller.orValue(false)) &&
+      variables.owners.exists(o, o.?controller.orValue(false) &&
+        o.apiVersion == 'qrab.dev/v1alpha1' && o.kind == 'VirtualMachine' &&
+        o.name == variables.priorAnnotations['qrab.dev/vm'] &&
+        !o.?blockOwnerDeletion.orValue(false))
+  validations:
+  - expression: "request.operation != 'CREATE' || variables.isDisk || variables.isState"
+    message: >-
+      the qrab operator may only create VM disk claims <vm>-disk-<disk> (volumeMode Block,
+      qrab.dev/vm and qrab.dev/disk labels) and migration state claims <vm>-state-<id>,
+      each controller-owned by its VirtualMachine with a matching qrab.dev/owner-uid label
+  - expression: "request.operation != 'UPDATE' || variables.updatesDisk || variables.adopts"
+    message: >-
+      the qrab operator may only update a VM disk claim it already owns for the same VM UID,
+      VM and disk, or make a dashboard-created <vm>-state claim controller-owned by that VM
+      without changing anything else
+  - expression: "request.operation != 'DELETE' || variables.isDisk || variables.isState"
+    message: the qrab operator may only delete VM disk claims and migration state claims of their VirtualMachine
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: qrab-operator-disk-claims
+spec:
+  policyName: qrab-operator-disk-claims
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: qrab
