@@ -8,7 +8,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY projects ./projects
 RUN --mount=type=cache,id=qrab-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=qrab-operator-target,target=/src/target,sharing=locked cargo-fresh prepare \
     && cargo build --release --locked -p qrab-operator --bin qrab-operator \
+        -p qrab-node-agent --bin qrab-node-agent \
     && cargo-fresh collect "$QRAB_REVISION" /out \
+        /src/target/release/qrab-node-agent \
         /src/target/release/qrab-operator
 
 FROM ${DEBIAN_IMAGE}
@@ -21,10 +23,13 @@ LABEL org.opencontainers.image.source="${QRAB_SOURCE_URL}" \
       org.opencontainers.image.revision="${QRAB_REVISION}" \
       org.opencontainers.image.description="Minimal namespaced qrab VirtualMachine operator"
 # qemu-utils: qemu-img for the image importer's Jobs.
+# iproute2 and nftables: ip and nft for qrab-node-agent.
 RUN sh /usr/local/libexec/qrab-apt-https && apt-get update --error-on=any \
     && apt-get install -y --no-install-recommends ca-certificates qemu-utils \
+        iproute2 nftables \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build \
+    /out/qrab-node-agent \
     /out/qrab-operator \
     /usr/local/bin/
 COPY --from=build /out/build-revision /usr/share/qrab/build-revision
