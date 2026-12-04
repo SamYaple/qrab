@@ -4,6 +4,7 @@ cd "$(dirname "$0")/../.."
 # The images, one per line.
 components=(
   manager
+  operator
 )
 component=${1:?usage: build.sh $(IFS='|'; printf '%s' "${components[*]}") TAG}
 tag=${2:?image tag required}
@@ -18,6 +19,10 @@ image="$registry/qrab/$component:$tag"
 case "$component" in
   manager)
     podman build --label "org.opencontainers.image.revision=$revision" -f contrib/images/Containerfile.manager --build-arg "QRAB_REVISION=$revision" --build-arg "QRAB_SOURCE_URL=$source_url" \
+      -t "$image" .
+    ;;
+  operator)
+    podman build --label "org.opencontainers.image.revision=$revision" -f contrib/images/Containerfile.operator --build-arg "QRAB_REVISION=$revision" --build-arg "QRAB_SOURCE_URL=$source_url" \
       -t "$image" .
     ;;
   *) echo "component must be one of: ${components[*]}" >&2; exit 1;;
