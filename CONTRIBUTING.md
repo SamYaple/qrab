@@ -9,7 +9,7 @@ how to report bugs. Everyone who takes part follows the
 
 You need:
 
-- A Rust toolchain from [rustup](https://rustup.rs/), Rust 1.88 or newer,
+- A Rust toolchain from [rustup](https://rustup.rs/), Rust 1.95 or newer,
   with the `rustfmt` and `clippy` components. CI pins a stable toolchain,
   currently 1.97.1, in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 - Optionally [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), for

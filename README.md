@@ -18,9 +18,9 @@ What sets qrab apart:
 
 - **A per-VM Redfish service and BMC.** Every VM gets its own DMTF Redfish
   endpoint (power, inventory, boot, virtual media, firmware and Secure Boot,
-  events and telemetry) and a browser console (display, keyboard and mouse
-  through noVNC), so existing bare-metal tooling and people manage VMs as
-  they would servers.
+  events and telemetry) and a browser console (display, keyboard and
+  mouse), so existing bare-metal tooling and people manage VMs as they
+  would servers.
 
 **Status: pre-alpha.** APIs, resource formats and manifests change without
 notice and there are no releases yet. qrab is preparing to apply to the
@@ -48,7 +48,7 @@ problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Development
 
-You need a Rust toolchain, Rust 1.88 or newer, with `rustfmt` and `clippy`.
+You need a Rust toolchain, Rust 1.95 or newer, with `rustfmt` and `clippy`.
 Then:
 
 ```sh
