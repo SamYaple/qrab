@@ -1,0 +1,84 @@
+# qrab-node-agent's API rights (see daemonset.yaml): watch qrab Pods, and write its
+# nic-plumbed condition on tap-mode anchors of its own node only. The node
+# comes from the Pod-bound token (authentication.kubernetes.io/node-name).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: qrab-node-agent
+  namespace: qrab
+rules:
+- apiGroups: ['']
+  resources: [pods]
+  verbs: [get, list, watch]
+- apiGroups: ['']
+  resources: [pods/status]
+  verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: qrab-node-agent
+  namespace: qrab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: qrab-node-agent
+subjects:
+- {kind: ServiceAccount, name: qrab-node-agent, namespace: qrab-node}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: qrab-node-agent-anchor-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: qrab
+    resourceRules:
+    - apiGroups: ['']
+      apiVersions: [v1]
+      operations: [UPDATE]
+      resources: [pods/status]
+  matchConditions:
+  - name: qrab-node-agent
+    expression: "request.userInfo.username == 'system:serviceaccount:qrab-node:qrab-node-agent'"
+  variables:
+  # The conditions qrab-node-agent writes: nic-plumbed on every tap anchor.
+  - name: conditions
+    expression: >-
+      ['qrab.dev/nic-plumbed']
+  - name: node
+    expression: "request.userInfo.extra[?'authentication.kubernetes.io/node-name'].orValue([''])[0]"
+  validations:
+  - expression: "variables.node != '' && object.spec.nodeName == variables.node"
+    message: qrab-node-agent writes only Pods on its own node
+  # The Pod as it was decides: a status write cannot make a Pod an anchor.
+  - expression: >-
+      oldObject.metadata.?labels['app.kubernetes.io/component'].orValue('') == 'vm-nic' &&
+      oldObject.metadata.?annotations['qrab.dev/nic-datapath'].orValue('') == 'tap'
+    message: qrab-node-agent writes only tap-mode NIC anchors
+  # A status write cannot change the Pod's spec or owner references (the Pod
+  # status strategy resets them), but it could change these.
+  - expression: >-
+      object.metadata.?labels == oldObject.metadata.?labels &&
+      object.metadata.?annotations == oldObject.metadata.?annotations &&
+      object.metadata.?finalizers == oldObject.metadata.?finalizers
+    message: qrab-node-agent changes no labels, annotations or finalizers
+  - expression: >-
+      object.status.?conditions.orValue([]).filter(c, !(c.type in variables.conditions)) ==
+        oldObject.status.?conditions.orValue([]).filter(c, !(c.type in variables.conditions)) &&
+      object.status.all(k, k == 'conditions' || (k in oldObject.status && object.status[k] == oldObject.status[k])) &&
+      oldObject.status.all(k, k == 'conditions' || k in object.status)
+    message: >-
+      qrab-node-agent changes only
+      its nic-plumbed condition
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: qrab-node-agent-anchor-status
+spec:
+  policyName: qrab-node-agent-anchor-status
+  validationActions: [Deny]

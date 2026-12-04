@@ -1,0 +1,18 @@
+# The operator's stable NIC address range (docs/networking.md, "Stable
+# addresses"). Keep it equal to the range variable of nic-addresses.yaml's
+# policy, QRAB_NIC_MASQUERADE (unset: true, so guests egress the cluster as
+# the node's IP) equal to its masquerade variable (docs/networking.md, "Guest
+# egress"), and QRAB_FRR_NAMESPACE (unset: frr-k8s-system) equal to its
+# frrNamespace variable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qrab-operator
+spec:
+  template:
+    spec:
+      containers:
+      - name: operator
+        env:
+        - name: QRAB_NIC_ADDRESS_RANGE
+          value: 10.244.128.0/17

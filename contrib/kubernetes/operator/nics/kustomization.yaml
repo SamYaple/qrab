@@ -1,0 +1,16 @@
+# Guest NICs on Cilium (docs/networking.md, "Cilium requirements"), as a
+# kustomize component of the operator bundle: the NIC address range, the
+# RBAC and admission policy of the NIC address pools, and the default-deny
+# CiliumNetworkPolicy of every guest NIC. A site overlay lists it under
+# `components:`. Without it the operator needs no Cilium, and a VM with
+# guest NICs is Blocked with reason InvalidSpec.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+- nic-default-deny.yaml
+- nic-addresses.yaml
+patches:
+- path: deployment.patch.yaml
+  target:
+    kind: Deployment
+    name: qrab-operator

@@ -1,0 +1,10 @@
+# The generic qrab-node-agent node agent (docs/networking.md, "Tap datapath"):
+# DaemonSet in qrab-node, its RBAC and status-write policy in qrab, and the
+# hostPath PersistentVolume and qrab claim of its socket that VM Pods mount.
+# Its image is a placeholder, registry.example.org; a site overlay pins it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- rbac.yaml
+- daemonset.yaml
+- socket-volume.yaml

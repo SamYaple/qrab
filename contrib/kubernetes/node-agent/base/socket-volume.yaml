@@ -1,0 +1,40 @@
+# qrab-node-agent's socket directory for VM Pods (docs/networking.md, "Tap
+# datapath"; docs/operator.md, "KVM acceleration"). The operator mounts the
+# claim read-only at /run/qrab-node-agent in every KVM VM Pod and every VM
+# Pod with guest NICs; their managers fetch /dev/kvm and tap/vhost-net
+# descriptors over the socket. The qrab namespace enforces Pod Security
+# restricted, which refuses hostPath volumes in a Pod but admits a
+# persistentVolumeClaim, so the hostPath is this cluster-scoped volume. It
+# has no node affinity: each VM Pod's kubelet mounts its own node's
+# directory, which the DaemonSet creates. Read-only does not prevent
+# connecting to the socket; the agent authorizes each peer by its Pod.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: qrab-node-agent
+  labels:
+    app.kubernetes.io/name: qrab-node-agent
+spec:
+  capacity: {storage: 1Mi}
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ''
+  volumeMode: Filesystem
+  # Only the VM namespace's claim may bind it.
+  claimRef: {namespace: qrab, name: qrab-node-agent}
+  hostPath: {path: /run/qrab-node-agent, type: Directory}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qrab-node-agent
+  namespace: qrab
+  labels:
+    app.kubernetes.io/name: qrab-node-agent
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: qrab-node-agent
+  resources:
+    requests: {storage: 1Mi}

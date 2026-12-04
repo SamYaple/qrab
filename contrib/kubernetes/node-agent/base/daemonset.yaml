@@ -1,0 +1,71 @@
+# qrab-node-agent, the per-node agent of the tap datapath and KVM
+# (docs/networking.md, "Tap datapath"; docs/operator.md, "KVM acceleration").
+# It is privileged with host PIDs: it enters NIC anchor Pods' network
+# namespaces to build their taps and hands tap, vhost-net and /dev/kvm
+# descriptors to VM managers over /run/qrab-node-agent/node-agent.sock,
+# which VM Pods mount through the socket-volume.yaml claim. Nodes for KVM
+# VMs need /dev/kvm and the label qrab.dev/kvm=true (set by the admin).
+# The bundle creates neither the qrab-node namespace, which must admit
+# privileged Pods (Pod Security level privileged), nor the qrab-node-agent
+# ServiceAccount in it.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: qrab-node-agent
+  namespace: qrab-node
+  labels:
+    app.kubernetes.io/name: qrab-node-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: qrab-node-agent
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qrab-node-agent
+    spec:
+      serviceAccountName: qrab-node-agent
+      # The api volume projects the Pod-bound token by hand with a one-hour
+      # expiry, which an automounted token may lack: the API server can extend
+      # that one's to a year (--service-account-extend-token-expiration).
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostPID: true
+      terminationGracePeriodSeconds: 5
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: node-agent
+        # The operator image ships this binary with ip and nft. Placeholder:
+        # a site overlay pins the real registry and digest with kustomize
+        # `images:`.
+        image: registry.example.org/qrab/operator@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        imagePullPolicy: Always
+        command: [/usr/local/bin/qrab-node-agent]
+        env:
+        - name: NODE_NAME
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        - {name: QRAB_NAMESPACE, value: qrab}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - {name: socket, mountPath: /run/qrab-node-agent}
+        - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+      - name: socket
+        hostPath: {path: /run/qrab-node-agent, type: DirectoryOrCreate}
+      - name: api
+        projected:
+          sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 3600}
+          - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+          - downwardAPI: {items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]}

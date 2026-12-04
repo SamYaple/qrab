@@ -1,0 +1,16 @@
+# Guest NICs start with no ingress or egress. Explicit security-group
+# policies may open only the traffic they require.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: qrab-guest-nic-default-deny
+  namespace: qrab
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: qrab
+      app.kubernetes.io/component: vm-nic
+  ingress:
+  - {}
+  egress:
+  - {}
