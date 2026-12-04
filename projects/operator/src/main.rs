@@ -80,10 +80,23 @@ async fn run() -> Result<()> {
         pinned_repository(&vm_image).is_some(),
         "QRAB_VM_IMAGE must pin the manager image by digest: <registry>/<path>@sha256:<digest>"
     );
+    #[cfg(feature = "node-agent")]
+    // Opt-in stable NIC addresses: needs Cilium multi-pool IPAM, and frr-k8s
+    // base configurations labelled qrab.dev/nic-route-base with
+    // QRAB_NIC_ROUTES=frr.
+    let nic_addresses =
+        qrab_operator::address::Addressing::from_env(|name| std::env::var(name).ok())
+            .map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "node-agent")]
+    if let Some(addressing) = &nic_addresses {
+        tracing::info!(routes=?addressing.routes, masquerade=addressing.masquerade, range=%addressing.range, "guest NIC addressing");
+    }
     let namespace = std::env::var("QRAB_NAMESPACE").unwrap_or_else(|_| "qrab".into());
     let settings = Settings {
         namespace,
         vm_image,
+        #[cfg(feature = "node-agent")]
+        nic_addresses,
     };
     let client = Client::try_default().await?;
     let vms: Api<VirtualMachine> = Api::namespaced(client.clone(), &settings.namespace);

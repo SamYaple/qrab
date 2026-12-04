@@ -13,6 +13,8 @@ fn settings() -> Settings {
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        #[cfg(feature = "node-agent")]
+        nic_addresses: None,
     }
 }
 
@@ -363,6 +365,104 @@ async fn live_rendered_pod_grows_in_place_without_a_restart() {
     assert_eq!(
         resources::plan_resize(&vm, &grown, &desired),
         ResizePlan::Steady
+    );
+}
+
+#[cfg(feature = "node-agent")]
+#[test]
+fn kvm_is_opt_in_placed_by_node_label_and_grows_vcpus_in_place() {
+    let tcg = vm();
+    let mut explicit = vm();
+    // The same spec with `accelerator: tcg` spelt out.
+    let mut spec = serde_json::to_value(&explicit.spec).unwrap();
+    spec["accelerator"] = json!("tcg");
+    explicit.spec = serde_json::from_value(spec).unwrap();
+    let default = resources::render(&tcg, &settings()).unwrap();
+    assert_eq!(
+        resources::render(&explicit, &settings()).unwrap().hash,
+        default.hash
+    );
+    assert!(
+        serde_json::to_value(&tcg.spec)
+            .unwrap()
+            .get("accelerator")
+            .is_none()
+    );
+    let mut kvm = vm();
+    kvm.spec.accelerator = api::Accelerator::Kvm;
+    let desired = resources::render(&kvm, &settings()).unwrap();
+    assert_ne!(
+        desired.hash, default.hash,
+        "switching accelerator restarts the VM"
+    );
+    let pod = serde_json::to_value(&desired.pod).unwrap();
+    let container = &pod["spec"]["containers"][0];
+    // No KVM device: no extended resource, no CDI device, no hostPath and no
+    // host user namespace pin. The manager gets a /dev/kvm descriptor from
+    // qrab-node-agent through its socket's claim, on a node labelled for KVM.
+    for side in ["requests", "limits"] {
+        assert_eq!(
+            container["resources"][side]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["cpu", "memory"]
+        );
+    }
+    let rendered = serde_json::to_string(&pod).unwrap();
+    assert!(!rendered.contains("hostPath") && !rendered.contains("cdi"));
+    assert!(pod["spec"].get("hostUsers").is_none());
+    assert!(container["securityContext"]["privileged"] == false);
+    assert_eq!(
+        pod["spec"]["nodeSelector"],
+        json!({resources::KVM_NODE_LABEL: "true"})
+    );
+    assert!(
+        pod["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"node-agent","persistentVolumeClaim":{"claimName":resources::NODE_AGENT_CLAIM,"readOnly":true}}))
+    );
+    assert!(container["volumeMounts"].as_array().unwrap().contains(
+        &json!({"name":"node-agent","mountPath":"/run/qrab-node-agent","readOnly":true})
+    ));
+    assert!(resources::pod_matches(&desired.pod, &desired));
+    // A TCG VM without NICs needs neither the socket nor KVM placement.
+    let tcg_pod = serde_json::to_value(&default.pod).unwrap();
+    assert!(tcg_pod["spec"].get("nodeSelector").is_none());
+    assert!(
+        !serde_json::to_string(&tcg_pod)
+            .unwrap()
+            .contains("node-agent")
+    );
+    assert!(config(&default).get("kvm_source").is_none());
+    assert_eq!(config(&desired)["accelerator"], "kvm");
+    assert_eq!(config(&desired)["kvm_source"], "node-agent");
+    assert_eq!(config(&desired)["hotplug"]["max_cpus"], 4);
+    kvm.spec.max_cpus = Some(6);
+    let pod = running(&kvm);
+    kvm.spec.cpus = 3;
+    let desired = rerender(&kvm, &pod);
+    assert_eq!(config(&desired)["hotplug"]["max_cpus"], 6);
+    let ResizePlan::Grow(patch) = resources::plan_resize(&kvm, &pod, &desired) else {
+        panic!("KVM vCPU growth is in place");
+    };
+    assert_eq!(
+        patch["spec"]["containers"][0]["resources"],
+        json!({"requests":{"cpu":"3","memory":"768Mi"},"limits":{"cpu":"4","memory":"1Gi"}})
+    );
+    kvm.spec.max_cpus = None;
+    kvm.spec.cpus = 5;
+    assert!(
+        matches!(resources::plan_resize(&kvm, &pod, &rerender(&kvm, &pod)), ResizePlan::Restart(m) if m.contains("maximum"))
+    );
+    let schema = &api::crd()["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["properties"]["accelerator"];
+    assert_eq!(schema["enum"], json!(["kvm", "tcg"]));
+    assert!(
+        schema.get("default").is_none(),
+        "absent means tcg; stored CRs gain no field"
     );
 }
 

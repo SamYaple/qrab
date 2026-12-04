@@ -1,5 +1,9 @@
 pub(crate) mod storage_guard;
 
+#[cfg(feature = "node-agent")]
+#[cfg(test)]
+mod retirement_tests;
+
 use crate::{
     Error, Result,
     api::VirtualMachine,
@@ -9,7 +13,15 @@ use crate::{
     resources::{self, Desired, GuestSize, ResizePlan},
     status::{publish, state},
 };
+#[cfg(feature = "node-agent")]
+use crate::{
+    address,
+    api::NicStatus,
+    nic::{self, NicEndpoint},
+};
 use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod};
+#[cfg(feature = "node-agent")]
+use kube::api::ListParams;
 use kube::{
     Api, ResourceExt,
     api::{DeleteParams, Patch, PatchParams, PostParams, Preconditions},
@@ -112,6 +124,350 @@ async fn provision_claims(
     Ok(Ok(Provisioned::block(block)))
 }
 
+#[cfg(feature = "node-agent")]
+/// Converge the NIC anchor Pods of `spec.nics`, remove those of dropped
+/// NICs and record `status.nics`. Each NIC claims, announces, fences and
+/// releases a stable address pool, so guest NICs need stable addressing
+/// (`QRAB_NIC_ADDRESS_RANGE`). Each anchor is pinned to the VM Pod's node and
+/// created once that Pod is scheduled. Returns every NIC's pool address,
+/// `Ok(None)` while one is missing, or `Err(action)` after publishing a
+/// change.
+///
+/// The VM Pod does not wait for anchors: the guest's address is the NIC's
+/// pool address, and the manager waits for qrab-node-agent before QEMU starts.
+/// `status.nics[].ready` is the anchor's readiness (qrab-node-agent's plumbed
+/// condition).
+async fn reconcile_nics(
+    vm: &VirtualMachine,
+    ctx: &Context,
+    vms: &Api<VirtualMachine>,
+    pods: &Api<Pod>,
+    vm_pod: Option<&Pod>,
+) -> Result<std::result::Result<Option<Vec<NicEndpoint>>, Action>> {
+    let vm_node = vm_pod.and_then(|p| p.spec.as_ref()?.node_name.as_deref());
+    let addressing = ctx.settings.nic_addresses.as_ref();
+    if vm.spec.nics.is_empty()
+        && vm.status.as_ref().is_none_or(|s| s.nics.is_empty())
+        && !address::has_finalizer(vm)
+    {
+        return Ok(Ok(Some(Vec::new())));
+    }
+    let uid = vm
+        .uid()
+        .ok_or_else(|| Error::Invalid("VM UID is required".into()))?;
+    // Recorded before the first claim, so deletion always finds the pools.
+    if addressing.is_some() && !vm.spec.nics.is_empty() && !address::has_finalizer(vm) {
+        address::vm_finalizer(vms, vm, true).await?;
+        return Ok(Err(Action::requeue(Duration::from_secs(1))));
+    }
+    let mut addresses = if addressing.is_some() || address::has_finalizer(vm) {
+        Some(address::Addresses::load(&ctx.client, frr_namespace(ctx).as_deref()).await?)
+    } else {
+        None
+    };
+    let selector = format!(
+        "app.kubernetes.io/component={},{}={uid}",
+        nic::COMPONENT,
+        meta::OWNER_UID
+    );
+    let nic_pods = pods
+        .list(&ListParams::default().labels(&selector))
+        .await?
+        .items;
+    let (mut endpoints, mut statuses) = (Vec::new(), Vec::new());
+    for spec in &vm.spec.nics {
+        let pool = match (addressing, addresses.as_mut()) {
+            (Some(addressing), Some(addresses)) => Some(match addresses.of(&uid, &spec.name) {
+                Some(pool) => pool.clone(),
+                None => addresses.claim(addressing, vm, &spec.name).await?,
+            }),
+            _ => None,
+        };
+        let address = pool
+            .as_ref()
+            .and_then(|p| address::pool_address(&p.name_any()));
+        let pool_name = pool.as_ref().map(|p| p.name_any()).ok_or_else(|| {
+            Error::Invalid("guest NICs need stable NIC addresses (QRAB_NIC_ADDRESS_RANGE)".into())
+        })?;
+        // The anchor template; None while it waits for the VM Pod's node.
+        let template = vm_node
+            .map(|node| nic::render_anchor(vm, &ctx.settings, spec, &pool_name, node))
+            .transpose()?
+            .map(|a| (a.pod, a.hash));
+        // The anchor on the VM Pod's node; others are retired below.
+        let name = vm_node.map(|node| nic::anchor_name(vm, &spec.name, node));
+        let mut endpoint = None;
+        let live = match &name {
+            Some(name) => pods.get_opt(name).await?,
+            None => None,
+        };
+        let name = name.unwrap_or_default();
+        match &live {
+            Some(actual) if !meta::owned(actual, vm) => {
+                return Err(Error::Ownership(format!(
+                    "Pod {name} is not owned by this VM UID"
+                )));
+            }
+            Some(actual) if actual.metadata.deletion_timestamp.is_some() => {}
+            Some(actual)
+                if template
+                    .as_ref()
+                    .is_some_and(|(pod, hash)| !nic::template_matches(actual, pod, hash))
+                    || matches!(
+                        actual.status.as_ref().and_then(|s| s.phase.as_deref()),
+                        Some("Failed" | "Succeeded")
+                    ) =>
+            {
+                delete(pods, actual).await?;
+            }
+            Some(actual) => {
+                if let Some(patch) = nic::security_group_patch(actual, spec) {
+                    pods.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
+                        .await?;
+                }
+                endpoint = nic::endpoint(actual, &spec.name)
+                    .filter(|e| address.is_none_or(|a| e.ip == std::net::IpAddr::V4(a)));
+            }
+            // Anchors hold no VM state; a missing one is simply recreated.
+            None => {
+                if let Some((pod, _)) = &template {
+                    pods.create(&PostParams::default(), pod).await?;
+                }
+            }
+        }
+        if vm_node.is_some() {
+            retire_other_anchors(ctx, pods, vm, pods_of(&nic_pods, &spec.name), &name).await?;
+        }
+        let anchor_ready = endpoint.is_some();
+        let endpoint = address.map(|a| NicEndpoint {
+            name: spec.name.clone(),
+            ip: std::net::IpAddr::V4(a),
+        });
+        if let (Some(addresses), Some(pool), Some(ip)) = (&addresses, &pool, address) {
+            let holder = live.as_ref().filter(|p| {
+                p.status.as_ref().and_then(|s| s.pod_ip.as_deref()) == Some(&ip.to_string())
+            });
+            addresses.route(pool, holder).await?;
+            if holder.is_none() {
+                let bound = pods_of(&nic_pods, &spec.name)
+                    .filter_map(|p| p.spec.as_ref()?.node_name.clone())
+                    .collect();
+                addresses.fence(pool, &bound).await?;
+            }
+        }
+        statuses.push(NicStatus {
+            name: spec.name.clone(),
+            mac: nic::mac(&uid, &spec.name),
+            pod_name: name,
+            ip: endpoint.as_ref().map(|e| e.ip.to_string()),
+            ready: anchor_ready,
+            address: address.map(|a| a.to_string()),
+        });
+        endpoints.extend(endpoint);
+    }
+    // Dropped NICs. VM deletion is handled by `finalize_nics`.
+    let wanted = |labels: &std::collections::BTreeMap<String, String>| {
+        labels
+            .get(meta::NIC_LABEL)
+            .is_some_and(|n| vm.spec.nics.iter().any(|s| &s.name == n))
+    };
+    for stale in &nic_pods {
+        if !wanted(stale.labels())
+            && meta::owned(stale, vm)
+            && stale.metadata.deletion_timestamp.is_none()
+        {
+            delete(pods, stale).await?;
+        }
+    }
+    if let Some(addresses) = &addresses {
+        let mut kept = 0;
+        for pool in addresses.owned_by(&uid) {
+            let nic = pool
+                .labels()
+                .get(meta::NIC_LABEL)
+                .cloned()
+                .unwrap_or_default();
+            if wanted(pool.labels()) {
+                kept += 1;
+            } else if pods_of(&nic_pods, &nic).next().is_none() {
+                addresses.release(pool).await?;
+            } else {
+                kept += 1;
+            }
+        }
+        if kept == 0 && vm.spec.nics.is_empty() && address::has_finalizer(vm) {
+            address::vm_finalizer(vms, vm, false).await?;
+            return Ok(Err(Action::requeue(Duration::from_secs(1))));
+        }
+    }
+    if vm.status.as_ref().map(|s| &s.nics) != Some(&statuses) {
+        let mut status = vm.status.clone().unwrap_or_default();
+        status.nics = statuses;
+        publish(vms, vm, status).await?;
+        return Ok(Err(Action::requeue(Duration::from_secs(1))));
+    }
+    Ok(Ok(
+        (endpoints.len() == vm.spec.nics.len()).then_some(endpoints)
+    ))
+}
+
+#[cfg(feature = "node-agent")]
+/// Anchors of one NIC other than `current` (the VM Pod's node's) are
+/// annotated with a retire time on first sight and deleted once that passes,
+/// so the new node's announcement converges while the old node still
+/// forwards.
+async fn retire_other_anchors<'a>(
+    ctx: &Context,
+    pods: &Api<Pod>,
+    vm: &VirtualMachine,
+    anchors: impl Iterator<Item = &'a Pod>,
+    current: &str,
+) -> Result<()> {
+    let _ = ctx;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    for anchor in anchors {
+        if anchor.name_any() == current
+            || anchor.metadata.deletion_timestamp.is_some()
+            || !meta::owned(anchor, vm)
+        {
+            continue;
+        }
+        match anchor
+            .annotations()
+            .get(nic::RETIRE_ANNOTATION)
+            .and_then(|at| at.parse::<i64>().ok())
+        {
+            Some(at) if now >= at => delete(pods, anchor).await?,
+            Some(_) => {}
+            None => {
+                let at = (now + nic::RETIRE_DELAY_SECS).to_string();
+                let identity = pod_preconditions(anchor)?;
+                pods.patch(
+                    &anchor.name_any(),
+                    &PatchParams::default(),
+                    &Patch::Merge(json!({"metadata":{"uid":identity.uid,"resourceVersion":identity.resource_version,"annotations":{nic::RETIRE_ANNOTATION: at}}})),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "node-agent")]
+fn pods_of<'a>(pods: &'a [Pod], nic: &'a str) -> impl Iterator<Item = &'a Pod> + 'a {
+    pods.iter()
+        .filter(move |p| p.labels().get(meta::NIC_LABEL).map(String::as_str) == Some(nic))
+}
+
+#[cfg(feature = "node-agent")]
+/// Where NIC routes are announced; `None` when qrab announces none
+/// (`QRAB_NIC_ROUTES=cilium`). Without addressing configured, the default
+/// namespace, so a VM's finalizer still withdraws routes it left.
+fn frr_namespace(ctx: &Context) -> Option<String> {
+    match &ctx.settings.nic_addresses {
+        None => Some(address::DEFAULT_FRR_NAMESPACE.into()),
+        Some(addressing) => addressing.announced_in().map(str::to_owned),
+    }
+}
+
+#[cfg(feature = "node-agent")]
+enum Finalized {
+    /// No address pools to release.
+    Absent,
+    /// NIC Pods are still terminating.
+    Waiting,
+    /// The VM changed; reconcile again before touching it.
+    Patched,
+}
+
+#[cfg(feature = "node-agent")]
+/// On VM deletion: stop the NIC Pods, then release their addresses and drop
+/// the VM's address finalizer.
+async fn finalize_nics(
+    vm: &VirtualMachine,
+    ctx: &Context,
+    vms: &Api<VirtualMachine>,
+    pods: &Api<Pod>,
+) -> Result<Finalized> {
+    if !address::has_finalizer(vm) {
+        return Ok(Finalized::Absent);
+    }
+    let uid = vm
+        .uid()
+        .ok_or_else(|| Error::Invalid("VM UID is required".into()))?;
+    let selector = format!(
+        "app.kubernetes.io/component={},{}={uid}",
+        nic::COMPONENT,
+        meta::OWNER_UID
+    );
+    let nic_pods = pods
+        .list(&ListParams::default().labels(&selector))
+        .await?
+        .items;
+    if !nic_pods.is_empty() {
+        for pod in &nic_pods {
+            if pod.metadata.deletion_timestamp.is_none() && meta::owned(pod, vm) {
+                delete(pods, pod).await?;
+            }
+        }
+        return Ok(Finalized::Waiting);
+    }
+    let addresses = address::Addresses::load(&ctx.client, frr_namespace(ctx).as_deref()).await?;
+    for pool in addresses.owned_by(&uid) {
+        addresses.release(pool).await?;
+    }
+    address::vm_finalizer(vms, vm, false).await?;
+    Ok(Finalized::Patched)
+}
+
+#[cfg(feature = "node-agent")]
+/// Release address pools whose VM is gone (deleted past its finalizer) once
+/// no NIC Pod of theirs remains.
+async fn sweep_addresses(ctx: &Context) -> Result<()> {
+    if ctx.settings.nic_addresses.is_none() {
+        return Ok(());
+    }
+    let addresses = address::Addresses::load(&ctx.client, frr_namespace(ctx).as_deref()).await?;
+    if addresses.all().is_empty() {
+        return Ok(());
+    }
+    let vms: Api<VirtualMachine> = Api::namespaced(ctx.client.clone(), &ctx.settings.namespace);
+    let live: std::collections::BTreeSet<String> = vms
+        .list(&ListParams::default())
+        .await?
+        .items
+        .iter()
+        .filter_map(ResourceExt::uid)
+        .collect();
+    let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &ctx.settings.namespace);
+    for pool in addresses.all() {
+        let Some(uid) = pool.labels().get(meta::OWNER_UID) else {
+            continue;
+        };
+        if live.contains(uid) || !address::of_namespace(pool, &ctx.settings.namespace) {
+            continue;
+        }
+        let selector = format!(
+            "app.kubernetes.io/component={},{}={uid}",
+            nic::COMPONENT,
+            meta::OWNER_UID
+        );
+        if pods
+            .list(&ListParams::default().labels(&selector))
+            .await?
+            .items
+            .is_empty()
+        {
+            tracing::warn!(pool=%pool.name_any(), %uid, "releasing the NIC address of a VM that is gone");
+            addresses.release(pool).await?;
+        }
+    }
+    Ok(())
+}
+
 fn pod_preconditions(pod: &Pod) -> Result<Preconditions> {
     if pod.metadata.uid.as_deref().is_none_or(str::is_empty)
         || pod
@@ -212,10 +568,24 @@ async fn synchronize(
         Api::namespaced(ctx.client.clone(), &ctx.settings.namespace);
     let incarnation = resources::Incarnation::of(vm);
     let pod = pods.get_opt(&incarnation.pod).await?;
+    #[cfg(feature = "node-agent")]
+    let nics_finalized = if vm.metadata.deletion_timestamp.is_some() {
+        finalize_nics(vm, ctx, vms, &pods).await?
+    } else {
+        Finalized::Absent
+    };
+    #[cfg(feature = "node-agent")]
+    if matches!(nics_finalized, Finalized::Patched) {
+        return Ok(Action::requeue(Duration::from_secs(1)));
+    }
     if let Some(action) = storage_guard::reconcile(vm, pod.as_ref(), vms, &pods, ctx).await? {
         return Ok(action);
     }
     if vm.metadata.deletion_timestamp.is_some() {
+        #[cfg(feature = "node-agent")]
+        if matches!(nics_finalized, Finalized::Waiting) {
+            return Ok(Action::requeue(Duration::from_secs(2)));
+        }
         return Ok(Action::await_change());
     }
     resources::validate(vm, &ctx.settings)?;
@@ -243,6 +613,12 @@ async fn synchronize(
             return Ok(Action::requeue(Duration::from_secs(2)));
         }
     }
+    #[cfg(feature = "node-agent")]
+    // NIC anchors stay up while the VM is off; their addresses are stable.
+    let nics = match reconcile_nics(vm, ctx, vms, &pods, pod.as_ref()).await? {
+        Ok(nics) => nics,
+        Err(action) => return Ok(action),
+    };
     if !vm.spec.running {
         if let Some(pod) = &pod {
             delete(&pods, pod).await?;
@@ -370,6 +746,23 @@ async fn synchronize(
             .await?;
         tracing::info!(vm=%vm.name_any(), claim=%incarnation.state_claim, "the VM now owns its state claim");
     }
+    #[cfg(feature = "node-agent")]
+    let Some(nics) = nics else {
+        publish(
+            vms,
+            vm,
+            state(
+                vm,
+                pod.as_ref(),
+                "Pending",
+                false,
+                "NicPending",
+                "Waiting for the NIC addresses",
+            ),
+        )
+        .await?;
+        return Ok(Action::requeue(Duration::from_secs(3)));
+    };
     let provisioned = match provision_disks(vm, ctx, vms, pod.as_ref()).await? {
         Ok(provisioned) => provisioned,
         Err(action) => return Ok(action),
@@ -382,6 +775,8 @@ async fn synchronize(
     let inputs = resources::Inputs {
         provisioned: &provisioned,
         boot,
+        #[cfg(feature = "node-agent")]
+        nics: &nics,
     };
     let desired =
         resources::render_disks(vm, &ctx.settings, &inputs, &resources::Incarnation::of(vm))?;
@@ -608,6 +1003,8 @@ pub fn error_policy(vm: Arc<VirtualMachine>, error: &Error, _ctx: Arc<Context>) 
 /// forcibly removed parent.
 pub async fn sweep_orphans(ctx: Arc<Context>) -> Result<()> {
     storage_guard::sweep_orphans(ctx.clone()).await?;
+    #[cfg(feature = "node-agent")]
+    sweep_addresses(&ctx).await?;
     Ok(())
 }
 

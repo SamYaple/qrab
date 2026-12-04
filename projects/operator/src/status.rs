@@ -56,6 +56,12 @@ pub(crate) fn state(
             .map(|s| s.disks.clone())
             .unwrap_or_default(),
         resize: None,
+        #[cfg(feature = "node-agent")]
+        nics: vm
+            .status
+            .as_ref()
+            .map(|s| s.nics.clone())
+            .unwrap_or_default(),
         state_volume_claim: vm
             .status
             .as_ref()

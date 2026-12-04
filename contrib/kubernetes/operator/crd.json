@@ -46,6 +46,14 @@
             "properties": {
               "spec": {
                 "properties": {
+                  "accelerator": {
+                    "description": "`tcg` (the default) emulates the CPU on any node. `kvm` runs on nodes\nlabelled `qrab.dev/kvm=true`, where qrab-node-agent hands the manager a\n/dev/kvm descriptor, and enables vCPU hot-plug; without such a node the\nPod stays Pending. Changing it restarts the VM.",
+                    "enum": [
+                      "kvm",
+                      "tcg"
+                    ],
+                    "type": "string"
+                  },
                   "bootDisk": {
                     "default": "/opt/qrab/demo/boot.img",
                     "description": "Read-only UEFI boot media: the immutable image ESP, or one safe .img/.iso\nbasename in /var/lib/qrab-media when mediaVolumeClaim is configured.\nState, Secrets, nested paths and direct kernel boot are never selected.",
@@ -265,6 +273,39 @@
                     "minimum": 256.0,
                     "type": "integer"
                   },
+                  "nics": {
+                    "description": "Guest NICs. Each is a kernel tap with vhost-net in its own restricted\nanchor Pod (`<vm>-nic-<name>-<node>`) on the VM Pod's node, built by\nqrab-node-agent; the anchor's IP, Cilium identity and security-group\nlabels are the NIC's. NICs need the operator's QRAB_NIC_ADDRESS_RANGE.\nAdding a VM's first NIC or removing its last restarts it, unless it is a\nKVM VM with cloudInit; other NIC changes apply while it runs.",
+                    "items": {
+                      "description": "A guest NIC. Guest traffic leaves through its anchor Pod, never the VM Pod.",
+                      "properties": {
+                        "name": {
+                          "pattern": "^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$",
+                          "type": "string"
+                        },
+                        "securityGroups": {
+                          "description": "Each becomes the NIC Pod label `sg.qrab.dev/<group>: \"\"`\nfor CiliumNetworkPolicies to select. Changes apply without a restart.",
+                          "items": {
+                            "description": "A DNS label naming a security group.",
+                            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                            "type": "string"
+                          },
+                          "maxItems": 8,
+                          "type": "array",
+                          "x-kubernetes-list-type": "set"
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 4,
+                    "type": "array",
+                    "x-kubernetes-list-map-keys": [
+                      "name"
+                    ],
+                    "x-kubernetes-list-type": "map"
+                  },
                   "restartNonce": {
                     "default": "",
                     "description": "Change this value to restart without discarding the retained identity.",
@@ -396,6 +437,44 @@
                   },
                   "message": {
                     "type": "string"
+                  },
+                  "nics": {
+                    "default": [],
+                    "items": {
+                      "description": "Observed state of one guest NIC.",
+                      "properties": {
+                        "address": {
+                          "description": "The address this NIC keeps across nodes (its one-address\nCiliumPodIPPool); the same as `ip`.",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "ip": {
+                          "description": "The guest's address: the NIC's pool address.",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "mac": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "podName": {
+                          "type": "string"
+                        },
+                        "ready": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "mac",
+                        "name",
+                        "podName",
+                        "ready"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
                   },
                   "nodeName": {
                     "nullable": true,

@@ -5,6 +5,11 @@ use crate::{
     provision::Provisioned,
     settings::Settings,
 };
+#[cfg(feature = "node-agent")]
+use crate::{
+    api::{Accelerator, Nic},
+    nic::{NIC_LIMIT, NicEndpoint, mac as nic_mac},
+};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::{Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,23 @@ pub use self::resize::*;
 
 /// Guest size the Pod's QEMU booted with; resizes never change it.
 pub const BOOT_SIZE: &str = "qrab.dev/boot-size";
+#[cfg(feature = "node-agent")]
+/// Node label (value `true`) of the nodes KVM VMs run on: nodes with
+/// `/dev/kvm` and qrab-node-agent, which hands the VM's manager a `/dev/kvm`
+/// descriptor. The cluster admin sets it; VM Pods get no KVM device node.
+pub const KVM_NODE_LABEL: &str = "qrab.dev/kvm";
+#[cfg(feature = "node-agent")]
+/// The PersistentVolumeClaim (in the VM namespace) of qrab-node-agent's
+/// socket directory: a hostPath PersistentVolume, so the restricted VM Pod
+/// needs no hostPath volume of its own.
+/// contrib/kubernetes/node-agent/base/socket-volume.yaml declares both.
+pub const NODE_AGENT_CLAIM: &str = "qrab-node-agent";
+#[cfg(feature = "node-agent")]
+/// Where VM Pods mount [`NODE_AGENT_CLAIM`]; the manager's default
+/// `node_agent_socket` directory.
+pub const NODE_AGENT_DIR: &str = "/run/qrab-node-agent";
+#[cfg(feature = "node-agent")]
+const NODE_AGENT_VOLUME: &str = "node-agent";
 /// `kubectl exec`/`logs` without `-c` reach the VM owner, not a sidecar.
 pub const DEFAULT_CONTAINER: &str = "kubectl.kubernetes.io/default-container";
 const CPU_LIMIT_OVERHEAD_MILLIS: u32 = 1000;
@@ -89,6 +111,16 @@ impl GuestSize {
     /// vCPU headroom.
     pub fn maxima(self, vm: &VirtualMachine) -> Self {
         Self {
+            #[cfg(feature = "node-agent")]
+            cpus: if vm.spec.accelerator == Accelerator::Kvm {
+                vm.spec
+                    .max_cpus
+                    .unwrap_or((self.cpus * 4).min(64))
+                    .clamp(self.cpus, 256)
+            } else {
+                self.cpus
+            },
+            #[cfg(not(feature = "node-agent"))]
             cpus: self.cpus,
             memory_mib: vm
                 .spec
@@ -329,6 +361,8 @@ pub fn validate(vm: &VirtualMachine, settings: &Settings) -> Result<()> {
             ));
         }
     }
+    #[cfg(feature = "node-agent")]
+    validate_nics(&vm.spec.nics)?;
     if vm.spec.iscsi_disks.len() + vm.spec.disks.len() > 8 {
         return Err(Error::Invalid(
             "at most eight iSCSI disks are supported".into(),
@@ -367,6 +401,36 @@ pub fn validate(vm: &VirtualMachine, settings: &Settings) -> Result<()> {
     }
     if let Some(cloud_init) = &vm.spec.cloud_init {
         validate_cloud_init(cloud_init)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "node-agent")]
+fn validate_nics(nics: &[Nic]) -> Result<()> {
+    if nics.len() > NIC_LIMIT {
+        return Err(Error::Invalid(format!(
+            "at most {NIC_LIMIT} NICs are supported"
+        )));
+    }
+    let mut names = BTreeSet::new();
+    for nic in nics {
+        if !valid_name(&nic.name, 15) || !names.insert(&nic.name) {
+            return Err(Error::Invalid(
+                "NIC names must be unique lowercase DNS labels of 1..15 characters".into(),
+            ));
+        }
+        let mut groups = BTreeSet::new();
+        if nic.security_groups.len() > 8
+            || !nic
+                .security_groups
+                .iter()
+                .all(|g| valid_name(&g.0, 63) && groups.insert(&g.0))
+        {
+            return Err(Error::Invalid(format!(
+                "NIC {} may name at most 8 distinct security groups, each a DNS label",
+                nic.name
+            )));
+        }
     }
     Ok(())
 }
@@ -419,10 +483,37 @@ pub fn render_booted(vm: &VirtualMachine, settings: &Settings, boot: GuestSize) 
     let inputs = Inputs {
         provisioned: &Provisioned::default(),
         boot,
+        #[cfg(feature = "node-agent")]
+        nics: &[],
     };
     render_disks(vm, settings, &inputs, &Incarnation::of(vm))
 }
 
+#[cfg(feature = "node-agent")]
+/// The part of a VM config (vm.json) whose change needs a new QEMU. The NIC
+/// list and the seed's network-config are left out: the manager plugs and
+/// unplugs NICs while the guest runs and takes the seed at its next start.
+///
+/// ```
+/// use qrab_operator::resources::boot_identity;
+/// let one = r#"{"cpus":2,"nics":[{"id":"lan","mac":"02:00:00:00:00:01"}],"seed":{"meta_data":"m","network_config":"a"}}"#;
+/// let two = r#"{"cpus":2,"nic_slots":4,"seed":{"meta_data":"m","network_config":"b"}}"#;
+/// assert_eq!(boot_identity(one).unwrap()["seed"], boot_identity(two).unwrap()["seed"]);
+/// assert!(boot_identity(one).unwrap().get("nics").is_none());
+/// assert_ne!(boot_identity(one).unwrap(), boot_identity(two).unwrap(), "nic_slots still counts");
+/// ```
+pub fn boot_identity(config_data: &str) -> Result<Value> {
+    let mut config: Value = serde_json::from_str(config_data)?;
+    if let Some(config) = config.as_object_mut() {
+        config.remove("nics");
+        if let Some(seed) = config.get_mut("seed").and_then(Value::as_object_mut) {
+            seed.remove("network_config");
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(not(feature = "node-agent"))]
 /// The part of a VM config (vm.json) whose change needs a new QEMU: all of
 /// it.
 pub fn boot_identity(config_data: &str) -> Result<Value> {
@@ -432,6 +523,17 @@ pub fn boot_identity(config_data: &str) -> Result<Value> {
 /// Names the exact VM Pod incarnation, so a migration's source and target can
 /// be told apart by policy.
 pub const POD_LABEL: &str = "qrab.dev/pod";
+
+#[cfg(feature = "node-agent")]
+/// qrab-node-agent's socket directory ([`NODE_AGENT_CLAIM`]) and its
+/// read-only mount in the manager container. Read-only does not prevent
+/// connecting to the socket.
+pub fn node_agent_socket() -> (Value, Value) {
+    (
+        json!({"name":NODE_AGENT_VOLUME,"persistentVolumeClaim":{"claimName":NODE_AGENT_CLAIM,"readOnly":true}}),
+        json!({"name":NODE_AGENT_VOLUME,"mountPath":NODE_AGENT_DIR,"readOnly":true}),
+    )
+}
 
 /// Which Pod, ConfigMap, state PVC and node a VM process uses. Normally the
 /// Pod is named after the VM; a live migration's target has its own name,
@@ -464,6 +566,23 @@ impl Incarnation {
     }
 }
 
+#[cfg(feature = "node-agent")]
+/// As `render_booted`, with the address of every `spec.nics` entry, in
+/// order.
+pub fn render_attached(
+    vm: &VirtualMachine,
+    settings: &Settings,
+    boot: GuestSize,
+    nics: &[NicEndpoint],
+) -> Result<Desired> {
+    let inputs = Inputs {
+        provisioned: &Provisioned::default(),
+        boot,
+        nics,
+    };
+    render_disks(vm, settings, &inputs, &Incarnation::of(vm))
+}
+
 /// What a VM Pod is rendered from besides the VM and the operator's
 /// settings: what the VM reconcile found for it.
 pub struct Inputs<'a> {
@@ -471,6 +590,12 @@ pub struct Inputs<'a> {
     pub provisioned: &'a Provisioned,
     /// The guest size QEMU boots with.
     pub boot: GuestSize,
+    #[cfg(feature = "node-agent")]
+    /// The address of every `spec.nics` entry, in order. A NIC's address is
+    /// part of the VM's config (its seed's network-config): a changed address
+    /// reaches the running manager through the ConfigMap, and the guest at its
+    /// next boot.
+    pub nics: &'a [NicEndpoint],
 }
 
 /// Render the VM's ConfigMap and Pod for an explicit incarnation.
@@ -482,6 +607,19 @@ pub fn render_disks(
 ) -> Result<Desired> {
     let (provisioned, boot) = (inputs.provisioned, inputs.boot);
     validate(vm, settings)?;
+    #[cfg(feature = "node-agent")]
+    let nics = inputs.nics;
+    #[cfg(feature = "node-agent")]
+    if vm.spec.nics.len() != nics.len()
+        || vm
+            .spec
+            .nics
+            .iter()
+            .zip(nics)
+            .any(|(spec, nic)| spec.name != nic.name)
+    {
+        return Err(Error::Invalid("the NIC addresses are not ready yet".into()));
+    }
     if vm.spec.disks.len() != provisioned.ids().count()
         || vm
             .spec
@@ -502,6 +640,9 @@ pub fn render_disks(
     // Background GC needs no delete/finalizer authority on the parent CR.
     owner.block_owner_deletion = Some(false);
     let labels = json!({"app.kubernetes.io/name":"qrab", "app.kubernetes.io/component":"vm", "app.kubernetes.io/instance":name, "qrab.dev/owner-uid":uid, POD_LABEL:incarnation.pod});
+    #[cfg(feature = "node-agent")]
+    let accelerator = vm.spec.accelerator.as_str();
+    #[cfg(not(feature = "node-agent"))]
     let accelerator = "tcg";
     let mut config = json!({"restart_on_exit":true,"name":name,"memory_mib":boot.memory_mib,"cpus":boot.cpus,"accelerator":accelerator,"uefi":{"boot_disk":vm.spec.boot_disk},"tpm":{},"state_dir":"/var/lib/qrab","state_id":uid,"runtime_dir":"/run/qrab","control_socket":true,"control_dir":CONTROL_DIR,"startup_timeout_secs":30,"shutdown_grace_secs":5,
         "hotplug":{"max_cpus":maximum.cpus,"max_memory_mib":maximum.memory_mib,"limits_dir":SIZE_DIR,"cpu_overhead_millis":CPU_LIMIT_OVERHEAD_MILLIS,"memory_overhead_mib":MEMORY_LIMIT_OVERHEAD_MIB}});
@@ -520,9 +661,37 @@ pub fn render_disks(
             .map(|d| json!({"id":d.id,"path":d.device_path(),"read_only":d.read_only,"boot_index":d.boot_index}))
             .collect::<Vec<_>>());
     }
+    #[cfg(feature = "node-agent")]
+    if !nics.is_empty() {
+        config["nics"] = json!(
+            nics.iter()
+                .map(|n| json!({"id":n.name,"mac":nic_mac(&uid, &n.name)}))
+                .collect::<Vec<_>>()
+        );
+    }
+    #[cfg(feature = "node-agent")]
+    // Root ports for NICs added or removed while the guest runs, with stable
+    // NIC addresses: every KVM VM gets them, a TCG VM once it has a NIC (so
+    // TCG VMs without NICs keep their config).
+    if settings.nic_addresses.is_some()
+        && (vm.spec.accelerator == Accelerator::Kvm || !vm.spec.nics.is_empty())
+    {
+        config["nic_slots"] = json!(NIC_LIMIT);
+    }
+    #[cfg(feature = "node-agent")]
+    if vm.spec.accelerator == Accelerator::Kvm {
+        config["kvm_source"] = json!("node-agent");
+    }
     // Absent without spec.cloudInit, so existing template hashes are unchanged.
     if vm.spec.cloud_init.is_some() {
         config["seed"] = seed(vm, &uid);
+    }
+    #[cfg(feature = "node-agent")]
+    // A VM with NICs gets a seed even without spec.cloudInit.
+    if !nics.is_empty() {
+        config["seed"] = seed(vm, &uid);
+        let network_config = seed_network_config(&nic_addresses(&uid, nics));
+        config["seed"]["network_config"] = json!(network_config);
     }
     let config_data = serde_json::to_string_pretty(&config)?;
     let config_map: ConfigMap = serde_json::from_value(
@@ -580,6 +749,24 @@ pub fn render_disks(
     }
     if let Some(node) = &incarnation.node {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname":node});
+    }
+    #[cfg(feature = "node-agent")]
+    if vm.spec.accelerator == Accelerator::Kvm {
+        pod["spec"]["nodeSelector"][KVM_NODE_LABEL] = json!("true");
+    }
+    #[cfg(feature = "node-agent")]
+    // qrab-node-agent's socket: a KVM VM's /dev/kvm descriptor and every
+    // guest NIC's tap queues come through it.
+    if vm.spec.accelerator == Accelerator::Kvm || !vm.spec.nics.is_empty() {
+        let (volume, mount) = node_agent_socket();
+        pod["spec"]["volumes"]
+            .as_array_mut()
+            .expect("volumes")
+            .push(volume);
+        pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .expect("mounts")
+            .push(mount);
     }
     if !vm.spec.iscsi_disks.is_empty()
         || !vm.spec.disks.is_empty()
@@ -664,6 +851,10 @@ pub fn render_disks(
 
 /// Whether the operator renders a read-only mount of the volume `name`.
 fn read_only_volume(name: &str) -> bool {
+    #[cfg(feature = "node-agent")]
+    if name == NODE_AGENT_VOLUME {
+        return true;
+    }
     matches!(
         name,
         "config" | "size" | "media-catalog" | "firmware-catalog"

@@ -60,6 +60,13 @@ pub struct VirtualMachineSpec {
     )]
     #[schemars(with = "Option<i32>", range(min = 256, max = 1048576))]
     pub max_memory_mib: Option<u32>,
+    #[cfg(feature = "node-agent")]
+    /// `tcg` (the default) emulates the CPU on any node. `kvm` runs on nodes
+    /// labelled `qrab.dev/kvm=true`, where qrab-node-agent hands the manager a
+    /// /dev/kvm descriptor, and enables vCPU hot-plug; without such a node the
+    /// Pod stays Pending. Changing it restarts the VM.
+    #[serde(default, skip_serializing_if = "Accelerator::is_tcg")]
+    pub accelerator: Accelerator,
     /// Desired power state. While true the operator keeps a VM Pod and recreates
     /// it after exit or loss; a guest powered off inside it stays off until it
     /// is powered on again or a restartNonce change replaces the Pod. False
@@ -106,6 +113,16 @@ pub struct VirtualMachineSpec {
     /// CSI disks, whose volumes carry their own topology.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_node: Option<String>,
+    #[cfg(feature = "node-agent")]
+    /// Guest NICs. Each is a kernel tap with vhost-net in its own restricted
+    /// anchor Pod (`<vm>-nic-<name>-<node>`) on the VM Pod's node, built by
+    /// qrab-node-agent; the anchor's IP, Cilium identity and security-group
+    /// labels are the NIC's. NICs need the operator's QRAB_NIC_ADDRESS_RANGE.
+    /// Adding a VM's first NIC or removing its last restarts it, unless it is a
+    /// KVM VM with cloudInit; other NIC changes apply while it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 4))]
+    pub nics: Vec<Nic>,
     /// cloud-init NoCloud seed, attached as a read-only `cidata` disk.
     /// Opt-in; adding, changing or removing it restarts the VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +144,69 @@ pub struct CloudInit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 32768))]
     pub user_data: Option<String>,
+}
+
+#[cfg(feature = "node-agent")]
+/// A guest NIC. Guest traffic leaves through its anchor Pod, never the VM Pod.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Nic {
+    #[schemars(regex(pattern = r"^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$"))]
+    pub name: String,
+    /// Each becomes the NIC Pod label `sg.qrab.dev/<group>: ""`
+    /// for CiliumNetworkPolicies to select. Changes apply without a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 8))]
+    pub security_groups: Vec<SecurityGroup>,
+}
+
+#[cfg(feature = "node-agent")]
+/// A DNS label naming a security group.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(transparent)]
+pub struct SecurityGroup(
+    #[schemars(regex(pattern = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"))] pub String,
+);
+
+#[cfg(feature = "node-agent")]
+/// Observed state of one guest NIC.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NicStatus {
+    pub name: String,
+    pub mac: String,
+    pub pod_name: String,
+    /// The guest's address: the NIC's pool address.
+    pub ip: Option<String>,
+    pub ready: bool,
+    /// The address this NIC keeps across nodes (its one-address
+    /// CiliumPodIPPool); the same as `ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+#[cfg(feature = "node-agent")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Accelerator {
+    /// Portable emulation; the guest refuses hot-added vCPUs.
+    #[default]
+    Tcg,
+    Kvm,
+}
+
+#[cfg(feature = "node-agent")]
+impl Accelerator {
+    pub fn is_tcg(&self) -> bool {
+        *self == Self::Tcg
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcg => "tcg",
+            Self::Kvm => "kvm",
+        }
+    }
 }
 
 fn password_key() -> String {
@@ -236,6 +316,9 @@ pub struct VirtualMachineStatus {
     pub disks: Vec<DiskStatus>,
     /// In-place resource growth of the current Pod.
     pub resize: Option<ResizeStatus>,
+    #[cfg(feature = "node-agent")]
+    #[serde(default)]
+    pub nics: Vec<NicStatus>,
     /// The state PVC holding the VM's UEFI/TPM identity now, when a live
     /// migration moved it off `spec.stateVolumeClaim`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +505,15 @@ pub fn crd() -> serde_json::Value {
     ]);
     if let Some(image) = provisioned["items"]["properties"]["baseImage"].as_object_mut() {
         image.remove("nullable");
+    }
+    #[cfg(feature = "node-agent")]
+    {
+        let nics = &mut value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["properties"]["nics"];
+        nics["x-kubernetes-list-type"] = serde_json::json!("map");
+        nics["x-kubernetes-list-map-keys"] = serde_json::json!(["name"]);
+        nics["items"]["properties"]["securityGroups"]["x-kubernetes-list-type"] =
+            serde_json::json!("set");
     }
     value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
         ["stateVolumeClaim"]["x-kubernetes-validations"] = serde_json::json!([

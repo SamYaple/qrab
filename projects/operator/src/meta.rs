@@ -8,6 +8,8 @@ use kube::{Resource, ResourceExt};
 use serde_json::Value;
 
 pub const HASH: &str = "qrab.dev/template-hash";
+#[cfg(feature = "node-agent")]
+pub const NIC_LABEL: &str = "qrab.dev/nic";
 pub const OWNER_UID: &str = "qrab.dev/owner-uid";
 
 pub fn owned<K: Resource<DynamicType = ()>>(resource: &K, vm: &VirtualMachine) -> bool {

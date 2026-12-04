@@ -1,3 +1,5 @@
+#[cfg(feature = "node-agent")]
+pub mod address;
 pub mod api;
 pub mod context;
 pub mod controller;
@@ -6,6 +8,8 @@ pub mod image;
 pub mod image_import;
 pub mod image_job;
 pub mod meta;
+#[cfg(feature = "node-agent")]
+pub mod nic;
 pub mod power;
 pub mod provision;
 pub mod resources;

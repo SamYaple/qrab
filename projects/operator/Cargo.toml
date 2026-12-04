@@ -6,6 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Every feature is on by default.
+default = [
+    "node-agent",
+]
+# Guest NICs and KVM, both through qrab-node-agent: NIC anchor Pods and their
+# addresses, and the /dev/kvm descriptor of `accelerator: kvm`.
+node-agent = ["dep:qrab-node-agent"]
+
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -27,6 +36,8 @@ rustix = { workspace = true, features = ["fs"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
+# Shared tap-datapath names: the anchor annotation and plumbed condition.
+qrab-node-agent = { workspace = true, optional = true }
 
 [dev-dependencies]
 json-patch = "4"

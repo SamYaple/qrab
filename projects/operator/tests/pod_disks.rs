@@ -117,6 +117,8 @@ fn render_csi(
         &resources::Inputs {
             provisioned,
             boot: resources::GuestSize::of(machine),
+            #[cfg(feature = "node-agent")]
+            nics: &[],
         },
         &resources::Incarnation::of(machine),
     )

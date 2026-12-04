@@ -32,6 +32,10 @@
     },
     "validations": [
       {
+        "expression": "has(object.spec.accelerator) == has(oldObject.spec.accelerator) && (!has(object.spec.accelerator) || object.spec.accelerator == oldObject.spec.accelerator)",
+        "message": "the dashboard may change only spec.running on an existing VirtualMachine, not spec.accelerator"
+      },
+      {
         "expression": "has(object.spec.bootDisk) == has(oldObject.spec.bootDisk) && (!has(object.spec.bootDisk) || object.spec.bootDisk == oldObject.spec.bootDisk)",
         "message": "the dashboard may change only spec.running on an existing VirtualMachine, not spec.bootDisk"
       },
@@ -74,6 +78,10 @@
       {
         "expression": "has(object.spec.memoryMiB) == has(oldObject.spec.memoryMiB) && (!has(object.spec.memoryMiB) || object.spec.memoryMiB == oldObject.spec.memoryMiB)",
         "message": "the dashboard may change only spec.running on an existing VirtualMachine, not spec.memoryMiB"
+      },
+      {
+        "expression": "has(object.spec.nics) == has(oldObject.spec.nics) && (!has(object.spec.nics) || object.spec.nics == oldObject.spec.nics)",
+        "message": "the dashboard may change only spec.running on an existing VirtualMachine, not spec.nics"
       },
       {
         "expression": "has(object.spec.restartNonce) == has(oldObject.spec.restartNonce) && (!has(object.spec.restartNonce) || object.spec.restartNonce == oldObject.spec.restartNonce)",

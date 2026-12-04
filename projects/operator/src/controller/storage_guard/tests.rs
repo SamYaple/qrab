@@ -135,6 +135,8 @@ fn settings() -> Settings {
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        #[cfg(feature = "node-agent")]
+        nic_addresses: None,
     }
 }
 async fn get_claim() -> Response {
@@ -276,6 +278,8 @@ pub(crate) async fn server_backend(
                 "registry.example.org/qrab/manager@sha256:{}",
                 "a".repeat(64)
             ),
+            #[cfg(feature = "node-agent")]
+            nic_addresses: None,
         },
         disks,
     });
@@ -714,6 +718,8 @@ async fn config_apply_does_not_clobber_a_foreign_replacement_after_ownership_get
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        #[cfg(feature = "node-agent")]
+        nic_addresses: None,
     };
     let desired = resources::render(&vm, &settings).unwrap();
     let mut old = desired.config.clone();
