@@ -3,8 +3,12 @@
 `qrab-operator` reconciles namespaced `VirtualMachine` resources in
 `qrab.dev/v1alpha1`. It owns one Pod and ConfigMap per VM, plus the disk
 claims described below.
+It also owns the NIC anchor Pods described below.
 Each VM Pod runs `qrab-manager` (QEMU, OVMF UEFI and swtpm TPM2), by default
 under QEMU's TCG emulation.
+`spec.accelerator: kvm` selects KVM instead ([KVM acceleration](#kvm-acceleration)).
+Guest NICs are opt-in (`spec.nics`); each is a kernel tap in a separate NIC
+anchor Pod, so guest traffic never enters the VM Pod (see [Guest NICs](#guest-nics)).
 No guest Kubernetes token, VIF, arbitrary Pod template, leader election, VM
 admission webhook or cluster-wide controller is involved. Use one operator
 replica with `Recreate` deployment strategy.
@@ -14,6 +18,10 @@ This keeps identity retention independent of controller garbage collection.
 The operator reads PVCs and creates the block claims of `spec.disks`
 ([Disks](#disks)).
 It cannot change VM specs or manage another namespace.
+The guest NIC component is the exception: with it the operator also writes
+cluster-scoped NIC address pools and CiliumNode pool entries, and with
+`QRAB_NIC_ROUTES=frr` FRRConfigurations in `frr-k8s-system`
+([Guest NICs](#guest-nics), [Stable addresses](networking.md#stable-addresses)).
 
 ## Site configuration
 
@@ -64,11 +72,14 @@ cluster's own configuration: the bundles do not create them, and some
 registries bind pull authorization to a ServiceAccount's UID, so keep them
 stable. Create them first, then apply a site overlay of the generic operator
 bundle `contrib/kubernetes/operator`.
+Label the namespace to enforce Pod Security restricted, which every Pod the
+operator renders meets.
 VMs are applied on their own, so a platform apply never creates or retargets
 a VM:
 
 ```sh
 kubectl create namespace qrab
+kubectl label namespace qrab pod-security.kubernetes.io/enforce=restricted
 kubectl -n qrab create serviceaccount qrab-operator
 kubectl -n qrab create serviceaccount qrab-manager
 kubectl apply -k <site overlay of contrib/kubernetes/operator>
@@ -127,6 +138,174 @@ guest, not a desktop or persistent OS disk. There is no BIOS/direct-kernel
 fallback for operator VMs. Future guest disk/storage choices can extend this
 small API without exposing arbitrary Pod specifications.
 
+## The node agent
+
+KVM VMs and guest NICs need qrab-node-agent, a privileged DaemonSet that hands
+VM managers the host resources their Pods cannot open themselves
+([networking.md](networking.md#tap-datapath)). Every node that runs it needs:
+
+- Linux 6.5 or newer: the agent identifies its callers with `SO_PEERPIDFD`
+  and exits on older kernels;
+- cgroup v2, with kubelet's standard `/kubepods.slice` (systemd) or
+  `/kubepods` (cgroupfs) root;
+- the `tun` and `vhost_net` modules (`/dev/net/tun`, `/dev/vhost-net`): the
+  agent exits without them, even on a node that runs only KVM VMs;
+- for KVM VMs, `/dev/kvm` and the node label `qrab.dev/kvm=true`
+  ([KVM acceleration](#kvm-acceleration)).
+
+Its bundle `contrib/kubernetes/node-agent/base` holds the DaemonSet in
+`qrab-node`, its RBAC and status policy, and the socket claim that VM Pods
+mount. Like the operator's bundle, it creates neither its namespace nor its
+ServiceAccount. Its RBAC and the claim live in `qrab`, so create that
+namespace ([Create a VM](#create-a-vm)) first. A site overlay pins the
+agent's image, the operator image, which ships the agent, under the same
+name as for the operator:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../qrab/contrib/kubernetes/node-agent/base    # this checkout
+images:
+- name: registry.example.org/qrab/operator
+  newName: <registry>/qrab/operator
+  digest: sha256:<operator image digest>
+```
+
+```sh
+kubectl create namespace qrab-node
+kubectl label namespace qrab-node pod-security.kubernetes.io/enforce=privileged
+kubectl -n qrab-node create serviceaccount qrab-node-agent
+kubectl apply -k <site overlay of contrib/kubernetes/node-agent/base>
+kubectl -n qrab-node rollout status daemonset/qrab-node-agent
+```
+
+## Guest NICs
+
+[networking.md](networking.md) is the full description. In short:
+
+```yaml
+spec:
+  nics:
+  - name: lan
+    securityGroups: [web]
+```
+
+Guest NICs work with either accelerator; the VM Pod mounts qrab-node-agent's
+socket through the `qrab-node-agent` claim ([KVM acceleration](#kvm-acceleration)).
+They need Cilium ([Cilium requirements](networking.md#cilium-requirements))
+and stable NIC addresses
+(`QRAB_NIC_ADDRESS_RANGE`, [Stable addresses](networking.md#stable-addresses)).
+Without stable addresses the VM is `Blocked` with reason `InvalidSpec`.
+`QRAB_NIC_ROUTES` (`cilium`, the default, or `frr`) selects what makes each
+NIC's address reachable ([Cilium requirements](networking.md#cilium-requirements)),
+and `QRAB_NIC_MASQUERADE` (`true`, the default, or `false`) whether guests
+egress the cluster as the node's IP ([Guest egress](networking.md#guest-egress)).
+
+To use guest NICs, install [the node agent](#the-node-agent)
+and list the operator bundle's NIC component in the site overlay:
+
+```yaml
+resources:
+- ../qrab/contrib/kubernetes/operator        # this checkout
+components:
+- ../qrab/contrib/kubernetes/operator/nics
+```
+
+The component sets `QRAB_NIC_ADDRESS_RANGE` to `10.244.128.0/17` and adds
+the RBAC and admission policy of the NIC address pools (`nic-addresses.yaml`)
+and the default-deny policy of every NIC (`nic-default-deny.yaml`). The range
+must lie outside Cilium's default pool
+([Stable addresses](networking.md#stable-addresses)). A site with another
+range, or with `QRAB_NIC_MASQUERADE=false`, patches the Deployment's
+variables and the policy's `range` and `masquerade` variables alike. The
+policy's variables are CEL expressions, so the range is a quoted string; the
+`test` operations stop the build if the variables move:
+
+```yaml
+patches:
+- patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: qrab-operator
+    spec:
+      template:
+        spec:
+          containers:
+          - name: operator
+            env:
+            - name: QRAB_NIC_ADDRESS_RANGE
+              value: 10.250.0.0/16
+            - name: QRAB_NIC_MASQUERADE
+              value: "false"
+- target:
+    kind: ValidatingAdmissionPolicy
+    name: qrab-operator-nic-addresses
+  patch: |-
+    - op: test
+      path: /spec/variables/0/name
+      value: range
+    - op: replace
+      path: /spec/variables/0/expression
+      value: "'10.250.0.0/16'"
+    - op: test
+      path: /spec/variables/1/name
+      value: masquerade
+    - op: replace
+      path: /spec/variables/1/expression
+      value: "false"
+```
+
+- **Anchor Pods.** For each NIC the operator creates an anchor Pod
+  `<vm>-nic-<name>-<node>`, controller-owned by the VM, which runs
+  `qrab-manager anchor` (it waits for SIGTERM) as the `qrab-manager`
+  ServiceAccount with no API token. It is restricted, with no ports, probes
+  or volumes, and its IP is the guest's.
+  It is annotated with the NIC's address pool
+  (`ipam.cilium.io/ip-pool`, `ipam.cilium.io/require-pool-match: "true"`) and
+  `qrab.dev/nic-datapath: tap`, which selects it for qrab-node-agent.
+- **Anchor labels.** `app.kubernetes.io/name: qrab`,
+  `app.kubernetes.io/component: vm-nic`, `app.kubernetes.io/instance: <vm>`,
+  `qrab.dev/owner-uid`, `qrab.dev/nic: <name>`, and one
+  `sg.qrab.dev/<group>: ""` per security group. Nothing is per
+  Pod, so a second anchor of the same NIC shares its Cilium identity.
+- **Default deny.** The operator creates no policy for a NIC. The NIC
+  component's `qrab-guest-nic-default-deny` selects every anchor, so **a NIC
+  has no ingress or egress until a security-group policy allows it**
+  ([networking.md](networking.md#default-deny-baseline)).
+- **Placement.** The anchor is created once the VM Pod is scheduled and is
+  pinned to that node (`matchFields metadata.name`). A VM Pod on another node
+  gets new anchors; anchors on other nodes are annotated
+  `qrab.dev/retire-after` and then deleted.
+- **Readiness and status.** qrab-node-agent builds the NIC's tap in the anchor's
+  network namespace and sets the anchor's readiness gate
+  `qrab.dev/nic-plumbed`. `status.nics` reports `name`, `mac`,
+  `podName`, `ip` (the pool address), `address` and `ready` (the anchor's
+  readiness).
+- **Startup.** The VM Pod does not wait for anchors. Its config gets
+  `nics: [{id, mac}]` and the seed's static addresses, and the manager waits
+  for qrab-node-agent before starting QEMU. The MAC is `02:` plus five bytes of
+  SHA-256 over the VM UID and NIC name.
+- **Changes.**
+  - Adding or removing a NIC patches the VM ConfigMap without replacing the
+    VM Pod: the template hash and the restart decision leave out `nics` and
+    the seed's network-config, and with stable addresses every KVM VM and
+    every TCG VM with a NIC gets `nic_slots: 4` root ports, so the manager
+    plugs NICs live ([networking.md](networking.md#hot-attach-and-detach)).
+    A VM's first NIC and its last are the exception: adding the first or
+    removing the last restarts the VM unless it is a KVM VM with
+    `spec.cloudInit`. A TCG VM gets its root ports, and a VM without
+    `spec.cloudInit` its cloud-init seed, with its first NIC.
+  - Security-group changes patch anchor labels in place.
+  - A missing or failed anchor is recreated on the VM Pod's node with the
+    same address.
+  - Removing a NIC deletes its anchor and then releases its address.
+    Deleting the VM stops its anchors before releasing their addresses.
+- **Selectors.** Anchors share `app.kubernetes.io/instance` with their VM.
+  Anything meant for the VM Pod must also select
+  `app.kubernetes.io/component: vm`.
+
 ## cloud-init seed
 
 `spec.cloudInit` is opt-in. With it, the VM gets a read-only cloud-init NoCloud
@@ -159,6 +338,17 @@ spec:
   validation errors do not quote it.
 - Validation: `hostname` must be a DNS label (1..63 lowercase letters, digits,
   hyphens), and `userData` must be at most 32 KiB.
+- **Static network-config for NICs.** A VM with `spec.nics` always gets a
+  seed, even without `cloudInit`. Its network-config v2 is rendered by
+  `resources::seed_network_config`, with one entry per NIC:
+  - the interface is matched by its guest MAC and named `ethN`;
+  - the address is the NIC's stable address as /32;
+  - the default route goes `on-link` via qrab-node-agent's fixed gateway
+    `169.254.1.1` on the tap;
+  - the nameserver is `169.254.1.1`, which qrab-node-agent redirects to the
+    anchor's resolver.
+- qrab-node-agent also answers DHCP on each tap with the same address,
+  gateway and DNS, for guests that ignore the seed's network-config.
 
 ## Disks
 
@@ -371,6 +561,7 @@ routine remounts from broadening retained private-file access.
 Status reports `observedGeneration`, `phase`, `ready`, `reason`, `message`, Pod
 name/UID/node, the state PVC UID, in-place `resize` progress, provisioned
 `disks`, iSCSI release/recovery fields and `conditions`.
+VMs with guest NICs also report `nics`.
 Invalid specs and ownership conflicts are reported as Blocked rather than
 mutating unrelated resources.
 
@@ -421,6 +612,8 @@ kubectl -n qrab get qvm "$vm" -o jsonpath='{.status.resize}'
   64; memory at most +64 GiB). **Linux refuses hot-added vCPUs under TCG**, so
   a TCG VM's effective vCPU ceiling is its booted count and CPU growth restarts;
   memory growth is in place.
+  `maxCpus` applies to `accelerator: kvm` VMs
+  (see [KVM acceleration](#kvm-acceleration)).
 
 `status.resize` reports `phase` (Applied, Proposed, InProgress, Deferred,
 Infeasible, Error), the kubelet `message`, requested and applied guest sizes,
@@ -466,6 +659,50 @@ They verify that API-server defaulting of the new template does not cause a
 restart loop and that the operator's own resize patch reaches `Applied` with
 `restartCount` 0.
 
+## KVM acceleration
+
+`spec.accelerator` is `tcg` (the default) or `kvm`.
+A `kvm` VM renders `"accelerator":"kvm"` (QEMU `-accel kvm -cpu host`) with
+`"kvm_source":"node-agent"`, and honours `maxCpus` for in-place vCPU growth.
+Switching the accelerator restarts the VM.
+
+The VM Pod gets no KVM device node, extended resource or CDI device and stays
+restricted: no privileged container, capability, hostPath, supplemental host
+group or host user namespace pin. Before every QEMU start its manager asks the
+node's qrab-node-agent for a `/dev/kvm` descriptor over the agent's socket.
+The agent authorizes the caller as it does for tap queues (SO_PEERCRED PID →
+cgroup → Pod UID: only a live qrab VM Pod on its node) and sends a fresh
+descriptor with SCM_RIGHTS; QEMU gets it as `-add-fd fd=<n>,set=1 -accel
+kvm,device=/dev/fdset/1`.
+A descriptor works in any user namespace.
+The host's `/dev/kvm` stays `root:kvm` 0660; only the privileged agent opens
+it.
+
+The socket directory reaches the VM Pod as the read-only claim
+`qrab-node-agent` (mounted at `/run/qrab-node-agent` for KVM VMs and VMs with
+guest NICs). The `qrab` namespace enforces Pod Security restricted, which
+refuses a Pod hostPath volume but admits a claim, so the claim is bound to a
+hostPath PersistentVolume of the node agent's directory without node affinity:
+each kubelet mounts its own node's directory
+(`contrib/kubernetes/node-agent/base/socket-volume.yaml`, part of the
+node-agent bundle; it must exist before KVM or networked VMs start).
+
+KVM VMs are placed by the node label `qrab.dev/kvm=true`, which the cluster
+admin sets on nodes that have `/dev/kvm` and run qrab-node-agent
+(`kubectl label node <node> qrab.dev/kvm=true`); the operator renders it as a
+`nodeSelector`.
+Without such a node a `kvm` Pod stays Pending. The label is admin-set
+rather than written by the agent so the privileged agent gets no write
+access to Node objects.
+
+Nested virtualization works: nodes that are themselves KVM guests with nested
+virtualization enabled (`kvm_amd`/`kvm_intel` `nested=1`) run VM Pods as
+nested (L2) guests.
+
+vCPUs grow in place: a `kvm` VM with `cpus: 1` and `maxCpus: 4` grew to 2
+and then 4 vCPUs in the same Pod with no restart. The CRD refuses `cpus`
+above `maxCpus`.
+
 ## UEFI and TPM
 
 Per-VM writable NVRAM and TPM state live under `/var/lib/qrab/identity` on the
@@ -483,6 +720,9 @@ PCR policy is enforced or that Secure Boot is enabled.
 
 - The operator owns only:
   - VM Pods and their ConfigMaps;
+  - NIC anchor Pods;
+  - the `qrab-nic-<address>` CiliumPodIPPools and FRRConfigurations that
+    claim and announce NIC addresses, bounded by `nic-addresses.yaml`;
   - the block PVCs of CSI `spec.disks` (`src/csi.rs`), with every PVC
     write bounded by `disk-claim-policy.yaml`.
 - The image importer runs as its own ServiceAccount. It owns only its
@@ -506,6 +746,8 @@ PCR policy is enforced or that Secure Boot is enabled.
   them.
 - A VM pod gets no guest NIC, no arbitrary Pod template and no Kubernetes API
   token.
+  Guest NICs are kernel taps in separate NIC anchor Pods, built by
+  qrab-node-agent ([networking](networking.md)).
 - Keep image digests pinned, validate ownership before every patch or
   delete, and use the custom resource's immutable UID as the manager's
   `state_id`.
