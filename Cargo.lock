@@ -1624,11 +1624,17 @@ dependencies = [
 name = "qrab-node-agent"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "futures",
+ "k8s-openapi",
+ "kube",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

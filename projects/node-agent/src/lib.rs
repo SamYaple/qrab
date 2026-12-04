@@ -13,7 +13,19 @@
 //! ([`wire::Op::Kvm`]): VM Pods get no KVM device node.
 //!
 //! docs/networking.md describes the datapath ("Tap datapath").
+#[cfg(feature = "agent")]
+pub mod anchor;
+#[cfg(feature = "agent")]
+pub mod authz;
+pub mod cgroup;
+pub mod dhcp;
 pub mod identity;
+#[cfg(feature = "agent")]
+pub mod plan;
+#[cfg(feature = "agent")]
+pub mod process;
+#[cfg(feature = "agent")]
+pub mod sys;
 pub mod wire;
 
 /// Anchor annotation the agent requires, set to [`DATAPATH_TAP`]: it plumbs
