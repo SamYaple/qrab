@@ -30,6 +30,9 @@ notice and there are no releases yet. qrab is preparing to apply to the
 **Try it without Kubernetes:** [docs/standalone.md](docs/standalone.md) runs
 one VM, supervised by `qrab-manager`, under podman or Docker Compose.
 
+**Run it on Kubernetes:** [docs/operator.md](docs/operator.md) installs the
+operator and creates a VM.
+
 ## Project
 
 | | |

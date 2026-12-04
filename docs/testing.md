@@ -21,6 +21,9 @@ requests.
 
 The script also checks formatting and runs strict Clippy on the
 hand-written crates.
+It also verifies that the committed CRDs and the dashboard update policy
+match `qrab-operator`'s output. CSI disk coverage is hermetic:
+unit tests converge `spec.disks` into block claims without a cluster.
 
 The manager's real-guest tests are ignored by default and need the built guest
 assets (`contrib/images`):
