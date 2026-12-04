@@ -41,6 +41,14 @@ exceptions = [
     # pending: docs/license-exceptions.md#unicode-30
     # ("(MIT OR Apache-2.0) AND Unicode-3.0")
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+
+    # pending: docs/license-exceptions.md#cdla-permissive-20
+    # (exc-2022-04-12-011 approved webpki-roots under its former MPL-2.0
+    # license; it does not cover CDLA-Permissive-2.0)
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+
+    # pending: docs/license-exceptions.md#apache-20-with-llvm-exception
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 # As in `cargo audit`, unmaintained notices are reviewed but do not fail the

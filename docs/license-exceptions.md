@@ -34,6 +34,8 @@ is stored in the repository.
 | License | Components | Use | Prior CNCF record |
 | --- | --- | --- | --- |
 | [Unicode-3.0](#unicode-30) | unicode-ident | build time | Unicode-DFS-2016 blanket, exc-2026-02-18-001 (predecessor license) |
+| [CDLA-Permissive-2.0](#cdla-permissive-20) | webpki-root-certs | wasm32 and dev only | webpki-roots under MPL-2.0, exc-2022-04-12-011 (former license) |
+| [Apache-2.0 WITH LLVM-exception](#apache-20-with-llvm-exception) | ar_archive_writer | build time | none |
 
 ## Unicode-3.0
 
@@ -60,3 +62,55 @@ is stored in the repository.
   notice-only license.
 
 [textseg]: https://github.com/cncf/foundation/issues/1242
+
+## CDLA-Permissive-2.0
+
+**Request: blanket exception for the crates of the webpki-roots project
+under CDLA-Permissive-2.0, or exception for qrab.**
+
+| Component | Version | Upstream URL | License |
+| --- | --- | --- | --- |
+| webpki-root-certs | 1.0.12 | https://github.com/rustls/webpki-roots | CDLA-Permissive-2.0 |
+
+- **How qrab uses it:**
+  - webpki-root-certs is a wasm32-only and dev-only dependency of
+    `rustls-platform-verifier`, which `kube-client` brings in; it is in
+    `Cargo.lock` but not built into the Linux binaries qrab ships.
+- **Modified:** no. Fetched from crates.io at build time.
+- **Runtime or build time:** webpki-root-certs is not built for Linux.
+- **Distribution and integration model:** User-Fetched Dependency.
+- **Structural separation:** Separated Component. **Communication:** Static
+  Linking. **Data exchange:** Arms-Length Only (DER certificate data).
+- **Notes for reviewers:** The CNCF approved webpki-roots for all projects
+  under its former MPL-2.0 license (exc-2022-04-12-011,
+  [cncf/foundation#172][webpki]). Upstream now licenses its crates under
+  CDLA-Permissive-2.0, a data license, since their content is derived from
+  the Mozilla / CCADB root list. CDLA-Permissive-2.0 is a permissive data
+  license with no share-alike terms.
+
+[webpki]: https://github.com/cncf/foundation/issues/172
+
+## Apache-2.0 WITH LLVM-exception
+
+**Request: exception for qrab, or a ruling that Apache-2.0 WITH LLVM-exception
+is covered by Apache-2.0.**
+
+| Component | Version | Upstream URL | License |
+| --- | --- | --- | --- |
+| ar_archive_writer | 0.5.5 | https://github.com/rust-lang/ar_archive_writer | Apache-2.0 WITH LLVM-exception |
+
+- **How qrab uses it:** a build dependency of `psm` (`stacker` →
+  `pest_stack_guard` → `pest`, reached from `kube-client`'s `jsonpath-rust`).
+  `psm`'s build script uses it to write a static archive of its assembly
+  stubs. Its code is not linked into any qrab binary.
+- **Modified:** no. Fetched from crates.io at build time.
+- **Runtime or build time:** build time only.
+- **Distribution and integration model:** User-Fetched Dependency (build time).
+  **Structural separation:** Separated Component. **Communication:** Separate
+  Process (runs inside a Cargo build script). **Data exchange:** Arms-Length
+  Only (writes an archive file).
+- **Notes for reviewers:** the LLVM exception only adds permissions to
+  Apache-2.0 (it waives the attribution requirement for object code compiled
+  from the software and resolves GPL-2.0 compatibility). Other crates in the
+  tree offer `Apache-2.0 WITH LLVM-exception` alongside `Apache-2.0` or `MIT`
+  and pass without an exception; ar_archive_writer offers only the `WITH` form.

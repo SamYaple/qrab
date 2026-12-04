@@ -4,6 +4,7 @@
 # Usage: contrib/check-runtime.sh [STAGE...]
 #   fmt     cargo fmt --check
 #   test    cargo test
+#           and the drift checks of the generated CRDs and policies
 #   clippy  strict Clippy (-D warnings)
 #   deny    cargo deny licenses
 #   advisories
@@ -41,6 +42,14 @@ stage_test() {
     for package in "${without_defaults[@]}"; do
         cargo test --locked -p "$package" --no-default-features
     done
+    crd_check_file=$(mktemp)
+    trap 'rm -f "$crd_check_file"' EXIT
+    cargo run --locked --quiet -p qrab-operator -- crd > "$crd_check_file"
+    cmp contrib/kubernetes/operator/crd.json "$crd_check_file"
+    cargo run --locked --quiet -p qrab-operator -- image-crd > "$crd_check_file"
+    cmp contrib/kubernetes/image-importer/base/crd.json "$crd_check_file"
+    cargo run --locked --quiet -p qrab-operator -- dashboard-update-policy > "$crd_check_file"
+    cmp contrib/kubernetes/operator/dashboard-update-policy.json "$crd_check_file"
 }
 
 stage_clippy() {

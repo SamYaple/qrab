@@ -1,0 +1,561 @@
+{
+  "apiVersion": "apiextensions.k8s.io/v1",
+  "kind": "CustomResourceDefinition",
+  "metadata": {
+    "name": "virtualmachines.qrab.dev"
+  },
+  "spec": {
+    "group": "qrab.dev",
+    "names": {
+      "kind": "VirtualMachine",
+      "plural": "virtualmachines",
+      "shortNames": [
+        "qvm"
+      ],
+      "singular": "virtualmachine"
+    },
+    "scope": "Namespaced",
+    "versions": [
+      {
+        "additionalPrinterColumns": [
+          {
+            "jsonPath": ".status.phase",
+            "name": "Phase",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.ready",
+            "name": "Ready",
+            "type": "boolean"
+          },
+          {
+            "jsonPath": ".status.nodeName",
+            "name": "Node",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.resize.phase",
+            "name": "Resize",
+            "type": "string"
+          }
+        ],
+        "name": "v1alpha1",
+        "schema": {
+          "openAPIV3Schema": {
+            "description": "Auto-generated derived type for VirtualMachineSpec via `CustomResource`",
+            "properties": {
+              "spec": {
+                "properties": {
+                  "bootDisk": {
+                    "default": "/opt/qrab/demo/boot.img",
+                    "description": "Read-only UEFI boot media: the immutable image ESP, or one safe .img/.iso\nbasename in /var/lib/qrab-media when mediaVolumeClaim is configured.\nState, Secrets, nested paths and direct kernel boot are never selected.",
+                    "maxLength": 148,
+                    "minLength": 2,
+                    "pattern": "^(/opt/qrab/demo/boot[.]img|/var/lib/qrab-media/[A-Za-z0-9][A-Za-z0-9._-]{0,123}[.](img|iso))$",
+                    "type": "string"
+                  },
+                  "cloudInit": {
+                    "description": "cloud-init NoCloud seed, attached as a read-only `cidata` disk.\nOpt-in; adding, changing or removing it restarts the VM.",
+                    "nullable": true,
+                    "properties": {
+                      "hostname": {
+                        "description": "Guest hostname, a DNS label. Defaults to the VM name.",
+                        "nullable": true,
+                        "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                        "type": "string"
+                      },
+                      "userData": {
+                        "description": "user-data passed through verbatim, at most 32 KiB. It is stored in\nthe VM's operator-owned ConfigMap; reference no secret you would not\nput there. Absent means an empty `#cloud-config`.",
+                        "maxLength": 32768,
+                        "nullable": true,
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "cpus": {
+                    "default": 1,
+                    "format": "int32",
+                    "maximum": 256.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "disks": {
+                    "description": "Disks the operator provisions and grows through its configured disk\nbackend: by default one VM-owned `volumeMode: Block` PVC per disk\n(CSI), or the iSCSI exports of another backend, whose CHAP credentials\nare generated into owned Secrets.",
+                    "items": {
+                      "description": "An operator-provisioned disk. With the CSI backend it is the VM-owned\nblock PVC `<vm>-disk-<id>`; with an iSCSI backend, target, portal, CHAP\naccount and Secret are derived from the VM UID and disk ID. A CR cannot\npoint it at another volume or LUN.",
+                      "properties": {
+                        "baseImage": {
+                          "description": "Immutable clone source; absent provisions a blank disk. With CSI it is\nthe VolumeSnapshot or block PVC `image-<name>-g<generation>` in the\nVM's namespace.",
+                          "properties": {
+                            "generation": {
+                              "format": "uint32",
+                              "maximum": 999999.0,
+                              "minimum": 1.0,
+                              "type": "integer"
+                            },
+                            "name": {
+                              "maxLength": 32,
+                              "minLength": 1,
+                              "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "generation",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "bootIndex": {
+                          "format": "int32",
+                          "maximum": 65535.0,
+                          "minimum": 0.0,
+                          "nullable": true,
+                          "type": "integer"
+                        },
+                        "id": {
+                          "pattern": "^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$",
+                          "type": "string"
+                        },
+                        "readOnly": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "sizeBytes": {
+                          "description": "Grow-only capacity, 16MiB..1TiB in whole MiB. Growth reaches the\nrunning guest online.",
+                          "format": "int64",
+                          "maximum": 1099511627776.0,
+                          "minimum": 16777216.0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "sizeBytes"
+                      ],
+                      "type": "object",
+                      "x-kubernetes-validations": [
+                        {
+                          "message": "sizeBytes may only grow; disks are never shrunk",
+                          "rule": "self.sizeBytes >= oldSelf.sizeBytes"
+                        },
+                        {
+                          "message": "baseImage is immutable; use a new disk id for another source",
+                          "rule": "has(self.baseImage) == has(oldSelf.baseImage) && (!has(self.baseImage) || self.baseImage == oldSelf.baseImage)"
+                        }
+                      ]
+                    },
+                    "maxItems": 8,
+                    "type": "array",
+                    "x-kubernetes-list-map-keys": [
+                      "id"
+                    ],
+                    "x-kubernetes-list-type": "map"
+                  },
+                  "firmwareCatalogVolumeClaim": {
+                    "description": "Explicit read-only approved firmware catalog PVC. Its root-owned sealed\nmanifest and CODE artifacts must satisfy manager catalog validation.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "image": {
+                    "description": "Optional immutable manager image; defaults to the operator's release\npin. It must be a digest of the repository the operator's\nQRAB_VM_IMAGE names.",
+                    "nullable": true,
+                    "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "iscsiDisks": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "bootIndex": {
+                          "format": "int32",
+                          "maximum": 65535.0,
+                          "minimum": 0.0,
+                          "nullable": true,
+                          "type": "integer"
+                        },
+                        "id": {
+                          "pattern": "^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$",
+                          "type": "string"
+                        },
+                        "lun": {
+                          "default": 0,
+                          "format": "int32",
+                          "maximum": 16383.0,
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "passwordSecret": {
+                          "properties": {
+                            "key": {
+                              "default": "password",
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "portal": {
+                          "type": "string"
+                        },
+                        "readOnly": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "target": {
+                          "type": "string"
+                        },
+                        "username": {
+                          "maxLength": 223,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "passwordSecret",
+                        "portal",
+                        "target",
+                        "username"
+                      ],
+                      "type": "object",
+                      "x-kubernetes-validations": [
+                        {
+                          "message": "disk identity is immutable; use a new id for deliberate replacement",
+                          "rule": "self.id == oldSelf.id && self.portal == oldSelf.portal && self.target == oldSelf.target && self.lun == oldSelf.lun"
+                        }
+                      ]
+                    },
+                    "maxItems": 8,
+                    "type": "array",
+                    "x-kubernetes-list-map-keys": [
+                      "id"
+                    ],
+                    "x-kubernetes-list-type": "map"
+                  },
+                  "maxCpus": {
+                    "description": "vCPU hot-plug ceiling fixed at boot. Defaults to 4x the booted count\n(at most 64). Growth beyond it, or changing it, restarts the VM.",
+                    "format": "int32",
+                    "maximum": 256.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  "maxMemoryMiB": {
+                    "description": "Memory hot-plug ceiling fixed at boot. Defaults to 4x the booted size\n(at most +64 GiB). Growth beyond it, or changing it, restarts the VM.",
+                    "format": "int32",
+                    "maximum": 1048576.0,
+                    "minimum": 256.0,
+                    "type": "integer"
+                  },
+                  "mediaVolumeClaim": {
+                    "description": "Explicit read-only catalog PVC of approved virtual media. Mounted only\ninto the manager; no file uploads, PVC creation or garbage collection.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "memoryMiB": {
+                    "default": 512,
+                    "format": "int32",
+                    "maximum": 1048576.0,
+                    "minimum": 256.0,
+                    "type": "integer"
+                  },
+                  "restartNonce": {
+                    "default": "",
+                    "description": "Change this value to restart without discarding the retained identity.",
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "running": {
+                    "default": true,
+                    "description": "Desired power state. While true the operator keeps a VM Pod and recreates\nit after exit or loss; a guest powered off inside it stays off until it\nis powered on again or a restartNonce change replaces the Pod. False\ndeletes the Pod and keeps the VM off.",
+                    "type": "boolean"
+                  },
+                  "secureBootCapable": {
+                    "description": "Select explicit secure-capable OVMF with SMM-protected variable flash.\nKey enrollment and requested enablement remain separate operations.",
+                    "type": "boolean"
+                  },
+                  "stateVolumeClaim": {
+                    "description": "Existing filesystem PVC for UEFI/vTPM identity. Manual and unproven\nclaims stay retained; a dashboard claim with exact matching launch\nprovenance is owned by its VM and garbage collected with it.",
+                    "maxLength": 253,
+                    "minLength": 1,
+                    "type": "string",
+                    "x-kubernetes-validations": [
+                      {
+                        "message": "stateVolumeClaim is immutable; identity migration must be deliberate",
+                        "rule": "self == oldSelf"
+                      }
+                    ]
+                  },
+                  "storageNode": {
+                    "description": "The VM's first node. Required for iSCSI disks (hand-declared or\nprovisioned by an iSCSI backend), which are node-pinned; optional for\nCSI disks, whose volumes carry their own topology.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stateVolumeClaim"
+                ],
+                "type": "object",
+                "x-kubernetes-validations": [
+                  {
+                    "message": "bootDisk media requires a separate mediaVolumeClaim and a safe basename without '..'",
+                    "rule": "self.bootDisk == '/opt/qrab/demo/boot.img' || (has(self.mediaVolumeClaim) && self.mediaVolumeClaim != '' && self.mediaVolumeClaim != self.stateVolumeClaim && !self.bootDisk.contains('..'))"
+                  }
+                ]
+              },
+              "status": {
+                "nullable": true,
+                "properties": {
+                  "conditions": {
+                    "default": [],
+                    "description": "`PoweredOff`: True while the VM is off (`spec.running=false`, or the\nguest powered off inside its Pod), Unknown when the read failed.",
+                    "items": {
+                      "description": "A Kubernetes-style status condition, as `kubectl wait --for=condition=`\nreads it.",
+                      "properties": {
+                        "lastTransitionTime": {
+                          "description": "When `status` last changed; RFC 3339 at second precision.",
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "observedGeneration": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "description": "`True`, `False` or `Unknown`.",
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "lastTransitionTime",
+                        "message",
+                        "observedGeneration",
+                        "reason",
+                        "status",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "disks": {
+                    "default": [],
+                    "items": {
+                      "description": "Observed state of one provisioned disk.",
+                      "properties": {
+                        "backend": {
+                          "description": "`csi` for a block PVC; absent for a disk recorded before the field.",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "capacityBytes": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "generation": {
+                          "description": "CHAP credential generation; increments only after a verified fence.\nAlways 0 for CSI disks.",
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "description": "The CSI driver's resize progress or error, when there is one.",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "phase": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "capacityBytes",
+                        "generation",
+                        "id",
+                        "phase"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "nodeName": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "observedGeneration": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "phase": {
+                    "type": "string"
+                  },
+                  "placementNode": {
+                    "description": "The node the VM runs on since its last live migration; replaces\n`spec.storageNode` as the scheduling pin.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "podName": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "podUid": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "ready": {
+                    "type": "boolean"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "resize": {
+                    "description": "In-place resource growth of the current Pod.",
+                    "nullable": true,
+                    "properties": {
+                      "appliedCpus": {
+                        "description": "Guest size whose limits the kubelet reports as applied.",
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "nullable": true,
+                        "type": "integer"
+                      },
+                      "appliedMemoryMiB": {
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "nullable": true,
+                        "type": "integer"
+                      },
+                      "bootCpus": {
+                        "description": "Size and hot-plug ceilings this Pod's QEMU booted with.",
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "bootMemoryMiB": {
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "cpus": {
+                        "description": "Guest size requested from the Pod's container resources.",
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "maxCpus": {
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "maxMemoryMiB": {
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "memoryMiB": {
+                        "format": "uint32",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "phase": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "bootCpus",
+                      "bootMemoryMiB",
+                      "cpus",
+                      "maxCpus",
+                      "maxMemoryMiB",
+                      "memoryMiB",
+                      "message",
+                      "phase"
+                    ],
+                    "type": "object"
+                  },
+                  "stateVolumeClaim": {
+                    "description": "The state PVC holding the VM's UEFI/TPM identity now, when a live\nmigration moved it off `spec.stateVolumeClaim`.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "stateVolumeUid": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "storageRecovery": {
+                    "description": "Administrator acknowledgment of hard target fencing after unclean loss.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "storageReleasedPodUid": {
+                    "description": "Recorded only after clean drain, before deleting the previous Pod.",
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message",
+                  "observedGeneration",
+                  "phase",
+                  "ready",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec"
+            ],
+            "title": "VirtualMachine",
+            "type": "object",
+            "x-kubernetes-validations": [
+              {
+                "message": "VM names must be at most 50 characters",
+                "rule": "size(self.metadata.name) <= 50"
+              },
+              {
+                "message": "storageNode is immutable; disk migration requires explicit fencing",
+                "rule": "!has(oldSelf.spec.storageNode) || (has(self.spec.storageNode) && self.spec.storageNode == oldSelf.spec.storageNode)"
+              },
+              {
+                "message": "cpus must not exceed maxCpus",
+                "rule": "!has(self.spec.maxCpus) || self.spec.cpus <= self.spec.maxCpus"
+              },
+              {
+                "message": "memoryMiB must not exceed maxMemoryMiB",
+                "rule": "!has(self.spec.maxMemoryMiB) || self.spec.memoryMiB <= self.spec.maxMemoryMiB"
+              }
+            ]
+          }
+        },
+        "served": true,
+        "storage": true,
+        "subresources": {
+          "status": {}
+        }
+      }
+    ]
+  }
+}
