@@ -6,3 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 description = "Per-node agent that hands each qrab VM the host resources its pod cannot open itself, such as the KVM accelerator and its NICs' tap and vhost-net descriptors"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+rustix = { workspace = true, features = ["event", "fs", "net", "thread", "time"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
