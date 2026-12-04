@@ -47,3 +47,4 @@ qapi-protocol.version = "0.2.2"
 # The workspace's own crates. They are not published, so they need no version.
 qrab-guest-agent = { path = "projects/qrab-guest-agent" }
 qrab-manager = { path = "projects/manager" }
+qrab-node-agent = { path = "projects/node-agent", default-features = false }

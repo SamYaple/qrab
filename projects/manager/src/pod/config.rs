@@ -17,6 +17,10 @@ fn name() -> String {
 fn memory() -> u64 {
     256
 }
+#[cfg(feature = "node-agent")]
+fn node_agent_socket() -> PathBuf {
+    std::path::Path::new(qrab_node_agent::SOCKET_DIR).join(qrab_node_agent::SOCKET_NAME)
+}
 
 fn cpus() -> u32 {
     1
@@ -86,8 +90,36 @@ pub enum Accelerator {
     Kvm,
 }
 
+#[cfg(feature = "node-agent")]
+/// Where a KVM VM's `/dev/kvm` descriptor comes from.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum KvmSource {
+    /// QEMU opens [`KVM_DEVICE`] itself, which the manager checks it can
+    /// (standalone, e.g. podman `--device /dev/kvm`).
+    #[default]
+    Device,
+    /// qrab-node-agent sends one before each QEMU start (Kubernetes VM Pods,
+    /// which have no KVM device node); see [`Config::kvm_fd`]. QEMU's kvm
+    /// accelerator must take the `device` property, as Debian 13's QEMU 10.0
+    /// does.
+    NodeAgent,
+}
+
+#[cfg(feature = "node-agent")]
+impl KvmSource {
+    fn is_device(&self) -> bool {
+        *self == Self::Device
+    }
+}
+
 /// The KVM device node that [`Accelerator::Kvm`] uses.
 pub const KVM_DEVICE: &str = "/dev/kvm";
+
+#[cfg(feature = "node-agent")]
+/// The QEMU fd set (`-add-fd set=…`) holding a node-agent KVM descriptor;
+/// the accelerator opens it as `device=/dev/fdset/<set>`.
+pub const KVM_FDSET: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -122,6 +154,137 @@ pub struct Uefi {
     pub boot_disk: PathBuf,
 }
 
+#[cfg(feature = "node-agent")]
+/// Most guest NICs one VM may attach.
+pub const NIC_LIMIT: usize = 8;
+
+#[cfg(feature = "node-agent")]
+/// A guest NIC: a multiqueue tap with vhost-net in the NIC's anchor Pod,
+/// whose descriptors qrab-node-agent hands over before each QEMU start.
+/// Guest traffic never enters this VM's own network namespace.
+/// docs/networking.md describes the datapath ("Tap datapath").
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Nic {
+    /// DNS label; QEMU ids are `nic-<id>`. It is also the NIC name
+    /// qrab-node-agent knows the anchor by.
+    pub id: String,
+    /// Unicast, locally administered guest MAC, e.g. `02:00:00:00:00:01`.
+    pub mac: String,
+    /// Root port `nicport<slot>` the device sits on (with
+    /// [`Config::nic_slots`]). The operator leaves it out and the manager
+    /// assigns slots ([`Config::slotted_nics`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+}
+
+#[cfg(feature = "node-agent")]
+impl Nic {
+    /// The QEMU netdev and device id.
+    pub fn qemu_id(&self) -> String {
+        format!("nic-{}", self.id)
+    }
+
+    /// QEMU id of root port `slot`.
+    pub fn port(slot: u8) -> String {
+        format!("nicport{slot}")
+    }
+}
+
+#[cfg(feature = "node-agent")]
+/// Chassis number of `nicport0`; each further port adds one.
+pub const NIC_CHASSIS: u32 = 16;
+
+#[cfg(feature = "node-agent")]
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+#[cfg(feature = "node-agent")]
+/// First descriptor number QEMU inherits for tap NICs; see
+/// [`Config::tap_fds`].
+pub const FIRST_TAP_FD: i32 = 3;
+
+#[cfg(feature = "node-agent")]
+/// Descriptor numbers one tap NIC's queues occupy in QEMU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapFds {
+    pub nic: String,
+    pub taps: Vec<i32>,
+    pub vhosts: Vec<i32>,
+}
+
+#[cfg(feature = "node-agent")]
+fn dns_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+}
+
+#[cfg(feature = "node-agent")]
+/// Parses `xx:xx:xx:xx:xx:xx` and requires a unicast, locally administered
+/// address, so a guest MAC never collides with a vendor-assigned one.
+pub fn parse_guest_mac(value: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = value.split(':');
+    for byte in &mut mac {
+        let part = parts.next()?;
+        if part.len() != 2 {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    (parts.next().is_none() && mac[0] & 0b01 == 0 && mac[0] & 0b10 != 0).then_some(mac)
+}
+
+#[cfg(feature = "node-agent")]
+fn validate_nics(nics: &[Nic], slots: u8) -> Result<()> {
+    if nics.len() > NIC_LIMIT {
+        return Err(Error::Config(format!(
+            "at most {NIC_LIMIT} guest NICs are supported"
+        )));
+    }
+    if usize::from(slots) > NIC_LIMIT {
+        return Err(Error::Config(format!("nic_slots is at most {NIC_LIMIT}")));
+    }
+    if slots > 0 {
+        if nics.len() > usize::from(slots) {
+            return Err(Error::Config(format!(
+                "{} guest NICs need more than the {slots} NIC root ports",
+                nics.len()
+            )));
+        }
+        let mut taken = std::collections::BTreeSet::new();
+        for slot in nics.iter().filter_map(|n| n.slot) {
+            if slot >= slots || !taken.insert(slot) {
+                return Err(Error::Config(
+                    "NIC slots must be unique and below nic_slots".into(),
+                ));
+            }
+        }
+    } else if nics.iter().any(|n| n.slot.is_some()) {
+        return Err(Error::Config("NIC slots need nic_slots".into()));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut macs = std::collections::BTreeSet::new();
+    for nic in nics {
+        if !dns_label(&nic.id) || !ids.insert(nic.id.as_str()) {
+            return Err(Error::Config("NIC ids must be unique DNS labels".into()));
+        }
+        if !parse_guest_mac(&nic.mac).is_some_and(|mac| macs.insert(mac)) {
+            return Err(Error::Config(format!(
+                "NIC {} needs a unique unicast, locally administered MAC",
+                nic.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tpm {
@@ -147,6 +310,10 @@ pub struct Config {
     pub cpus: u32,
     #[serde(default)]
     pub accelerator: Accelerator,
+    #[cfg(feature = "node-agent")]
+    /// Where a KVM VM's `/dev/kvm` descriptor comes from; ignored for TCG.
+    #[serde(default, skip_serializing_if = "KvmSource::is_device")]
+    pub kvm_source: KvmSource,
     #[serde(default)]
     pub kernel: Option<PathBuf>,
     #[serde(default)]
@@ -192,12 +359,28 @@ pub struct Config {
     pub state_id: Option<String>,
     #[serde(default = "runtime")]
     pub runtime_dir: PathBuf,
+    #[cfg(feature = "node-agent")]
+    /// qrab-node-agent's socket, mounted into VM Pods by the operator. Guest
+    /// NICs and [`KvmSource::NodeAgent`] use it.
+    #[serde(default = "node_agent_socket")]
+    pub node_agent_socket: PathBuf,
     #[serde(default = "startup")]
     pub startup_timeout_secs: u64,
     #[serde(default = "grace")]
     pub shutdown_grace_secs: u64,
     #[serde(default)]
     pub hotplug: Option<Hotplug>,
+    #[cfg(feature = "node-agent")]
+    /// Guest NICs. Empty means QEMU runs with `-nic none`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nics: Vec<Nic>,
+    #[cfg(feature = "node-agent")]
+    /// PCIe root ports reserved for guest NICs (`nicport0..`), so NICs can be
+    /// hot-attached and detached while the guest runs; at most
+    /// [`NIC_LIMIT`]. 0 puts the NICs on the root bus (`pcie.0`), fixed for
+    /// the QEMU run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nic_slots: u8,
     /// The file this config was read from, which the manager reads again
     /// while it runs.
     #[serde(skip)]
@@ -229,6 +412,28 @@ impl Config {
         let mut config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         config.source = Some(path.to_owned());
         Ok(config)
+    }
+
+    #[cfg(feature = "node-agent")]
+    /// The NICs with their root-port slots: explicit slots kept, the rest
+    /// given the lowest free ones in order. Without [`Self::nic_slots`] every
+    /// slot is `None`.
+    pub fn slotted_nics(&self) -> Vec<Nic> {
+        if self.nic_slots == 0 {
+            return self.nics.clone();
+        }
+        let mut taken: std::collections::BTreeSet<u8> =
+            self.nics.iter().filter_map(|n| n.slot).collect();
+        self.nics
+            .iter()
+            .map(|nic| {
+                let mut nic = nic.clone();
+                if nic.slot.is_none() {
+                    nic.slot = (0..self.nic_slots).find(|s| taken.insert(*s));
+                }
+                nic
+            })
+            .collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -355,14 +560,73 @@ impl Config {
         }
         super::iscsi::validate(&self.iscsi_disks)?;
         super::block::validate(&self.block_disks, &self.iscsi_disks)?;
+        #[cfg(feature = "node-agent")]
+        validate_nics(&self.nics, self.nic_slots)?;
         if let Some(seed) = &self.seed {
             seed.validate()?;
         }
         self.check_kvm()
     }
 
+    #[cfg(feature = "node-agent")]
+    /// The descriptor number QEMU inherits a node-agent `/dev/kvm` at, right
+    /// after every tap NIC's ([`Config::tap_fds`]); `None` unless this is a
+    /// [`KvmSource::NodeAgent`] KVM VM. QEMU has no KVM `fd=` property, so
+    /// the command line puts it in fd set [`KVM_FDSET`] and names that as
+    /// the accelerator's device.
+    pub fn kvm_fd(&self) -> Option<i32> {
+        (self.accelerator == Accelerator::Kvm && self.kvm_source == KvmSource::NodeAgent).then(
+            || {
+                self.tap_fds()
+                    .iter()
+                    .flat_map(|nic| nic.taps.iter().chain(&nic.vhosts))
+                    .max()
+                    .map_or(FIRST_TAP_FD, |last| last + 1)
+            },
+        )
+    }
+
+    #[cfg(feature = "node-agent")]
+    /// Queues per tap NIC: one per vCPU, up to what qrab-node-agent hands out.
+    pub fn tap_queues(&self) -> u8 {
+        u8::try_from(
+            self.cpus
+                .clamp(1, u32::from(qrab_node_agent::wire::MAX_QUEUES)),
+        )
+        .unwrap_or(1)
+    }
+
+    #[cfg(feature = "node-agent")]
+    /// Where each tap NIC's descriptors sit in QEMU: consecutive numbers from
+    /// [`FIRST_TAP_FD`] in NIC order, each NIC's tap queues then its
+    /// vhost-net descriptors.
+    pub fn tap_fds(&self) -> Vec<TapFds> {
+        let queues = i32::from(self.tap_queues());
+        let mut next = FIRST_TAP_FD;
+        let mut take = || {
+            let range: Vec<i32> = (next..next + queues).collect();
+            next += queues;
+            range
+        };
+        self.nics
+            .iter()
+            .map(|nic| TapFds {
+                nic: nic.id.clone(),
+                taps: take(),
+                vhosts: take(),
+            })
+            .collect()
+    }
+
     /// A KVM VM must be able to open [`KVM_DEVICE`].
+    /// One whose `kvm_source` is `node-agent` gets its descriptor from
+    /// qrab-node-agent instead and is not checked.
     pub(crate) fn check_kvm(&self) -> Result<()> {
+        #[cfg(feature = "node-agent")]
+        if self.kvm_source == KvmSource::NodeAgent {
+            // qrab-node-agent sends the descriptor before each QEMU start.
+            return Ok(());
+        }
         if self.accelerator == Accelerator::Kvm {
             OpenOptions::new()
                 .read(true)

@@ -216,7 +216,20 @@ impl ConfigView {
             },
             console: config.console,
             tpm: config.tpm.is_some(),
+            #[cfg(feature = "node-agent")]
+            guest_network: !config.nics.is_empty(),
+            #[cfg(not(feature = "node-agent"))]
             guest_network: false,
+            #[cfg(feature = "node-agent")]
+            nics: config
+                .nics
+                .iter()
+                .map(|nic| NicView {
+                    id: nic.id.clone(),
+                    mac: nic.mac.clone(),
+                })
+                .collect(),
+            #[cfg(not(feature = "node-agent"))]
             nics: Vec::new(),
             disks: disks.collect(),
             startup_timeout_secs: config.startup_timeout_secs,
@@ -319,6 +332,31 @@ impl ConfigView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "node-agent")]
+    #[test]
+    fn nics_show_id_and_mac_to_viewers() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "kernel": "/unused",
+            "nics": [{"id": "lan", "mac": "02:aa:bb:cc:dd:ee"}]
+        }))
+        .unwrap();
+        let view = ConfigView::new(&config, &Deployment::default());
+        assert!(view.guest_network);
+        let lan = [NicView {
+            id: "lan".into(),
+            mac: "02:aa:bb:cc:dd:ee".into(),
+        }];
+        assert_eq!(view.nics, lan);
+        let viewer = view.redacted();
+        assert!(viewer.guest_network);
+        assert_eq!(viewer.nics, lan);
+        let none: Config =
+            serde_json::from_value(serde_json::json!({"kernel": "/unused"})).unwrap();
+        let view = ConfigView::new(&none, &Deployment::default());
+        assert!(!view.guest_network && view.nics.is_empty());
+        assert!(serde_json::to_value(&view).unwrap().get("nics").is_none());
+    }
 
     #[test]
     fn block_disks_show_their_device_path_to_admins_only() {

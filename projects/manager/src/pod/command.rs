@@ -3,9 +3,63 @@
 use super::MediaPolicy;
 use super::{Accelerator, Config};
 use super::{HOTPLUG_BLOCK_MIB, hotplug::MEMORY_DEVICE};
+#[cfg(feature = "node-agent")]
+use super::{KVM_FDSET, Nic, config::NIC_CHASSIS};
 use super::{block, iscsi, seed};
 use crate::{Error, Result};
 use std::{fmt, path::Path, process::Stdio, time::Duration};
+
+#[cfg(feature = "node-agent")]
+impl Config {
+    /// `-nic none` without NICs; otherwise the NIC root ports and each NIC's
+    /// tap netdev and virtio-net device, on the descriptors of
+    /// [`Config::tap_fds`].
+    fn nic_arguments(&self, args: &mut Vec<String>) {
+        if self.nics.is_empty() {
+            args.extend(["-nic".into(), "none".into()]);
+        }
+        // Hot-pluggable ports for guest NICs; the root bus is not.
+        for slot in 0..self.nic_slots {
+            args.extend([
+                "-device".into(),
+                format!(
+                    "pcie-root-port,id={},bus=pcie.0,chassis={}",
+                    Nic::port(slot),
+                    NIC_CHASSIS + u32::from(slot)
+                ),
+            ]);
+        }
+        let joined = |fds: &[i32]| fds.iter().map(i32::to_string).collect::<Vec<_>>().join(":");
+        for (nic, fds) in self.slotted_nics().iter().zip(self.tap_fds()) {
+            let queues = fds.taps.len();
+            let multiqueue = if queues > 1 {
+                format!(",mq=on,vectors={}", 2 * queues + 2)
+            } else {
+                String::new()
+            };
+            // An empty romfile keeps iPXE out of the boot order.
+            args.extend([
+                "-netdev".into(),
+                format!(
+                    "tap,id={},fds={},vhost=on,vhostfds={}",
+                    nic.qemu_id(),
+                    joined(&fds.taps),
+                    joined(&fds.vhosts)
+                ),
+                "-device".into(),
+                format!(
+                    "virtio-net-pci,id={0},netdev={0},mac={1},romfile={2}{3}",
+                    nic.qemu_id(),
+                    nic.mac,
+                    multiqueue,
+                    nic.slot
+                        .map(|slot| format!(",bus={}", Nic::port(slot)))
+                        .unwrap_or_default()
+                ),
+            ]);
+        }
+    }
+}
 
 /// A QEMU release, as `qemu-system-x86_64 --version` reports it. The manager
 /// starts QEMU [`OLDEST`](Self::OLDEST) or newer and chooses each startup
@@ -119,8 +173,12 @@ impl Config {
         if self.uefi.is_some() {
             machine.push_str(",pflash0=pflash-code,pflash1=pflash-vars");
         }
+        #[cfg(feature = "node-agent")]
+        let kvm_fd = self.kvm_fd();
         let accel = match self.accelerator {
             Accelerator::Tcg => "tcg,thread=multi".to_owned(),
+            #[cfg(feature = "node-agent")]
+            Accelerator::Kvm if kvm_fd.is_some() => format!("kvm,device=/dev/fdset/{KVM_FDSET}"),
             Accelerator::Kvm => "kvm".to_owned(),
         };
         let mut args: Vec<String> = [
@@ -128,6 +186,10 @@ impl Config {
         ]
         .map(str::to_owned)
         .into();
+        #[cfg(feature = "node-agent")]
+        if let Some(fd) = kvm_fd {
+            args.extend(["-add-fd".into(), format!("fd={fd},set={KVM_FDSET}")]);
+        }
         args.extend(
             [
                 "-accel",
@@ -144,6 +206,9 @@ impl Config {
             ]
             .map(str::to_owned),
         );
+        #[cfg(feature = "node-agent")]
+        self.nic_arguments(&mut args);
+        #[cfg(not(feature = "node-agent"))]
         args.extend(["-nic".into(), "none".into()]);
         args.extend([
             "-chardev".into(),

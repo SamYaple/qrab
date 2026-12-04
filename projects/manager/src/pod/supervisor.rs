@@ -233,6 +233,11 @@ async fn power_on(
         // An in-place power cycle takes the seed from the config file as it
         // is now.
         if let Some(fresh) = config.source.as_deref().and_then(|p| Config::read(p).ok()) {
+            #[cfg(feature = "node-agent")]
+            {
+                // The NICs too.
+                config.nics = fresh.nics;
+            }
             config.seed = fresh.seed;
         }
         control.set_powering_on();
@@ -434,6 +439,57 @@ async fn run_qemu(
     relaunch: Option<&'static str>,
 ) -> Result<Cycle> {
     let (socket, console) = sockets;
+    #[cfg(feature = "node-agent")]
+    let mut shutdown = Box::pin(shutdown);
+    #[cfg(feature = "node-agent")]
+    // Tap NICs get fresh queues, and a node-agent KVM VM a fresh /dev/kvm
+    // descriptor, from qrab-node-agent for every QEMU start; the previous
+    // QEMU's closed when it exited. Refusals are retried (the anchors may
+    // still be plumbing) with the reason visible; the heartbeat stays fresh
+    // however long qrab-node-agent takes, and a shutdown ends the wait.
+    let inherited = {
+        let waiting_since = tokio::time::Instant::now();
+        let attempt = |delay| async move {
+            tokio::time::sleep(delay).await;
+            super::tap::fetch(config).await
+        };
+        let mut fetching = Box::pin(attempt(Duration::ZERO));
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    control.set_stopping();
+                    state.phase = Phase::Exited;
+                    return Ok(Cycle::Exit(Outcome {
+                        reason: "shutdown-waiting-for-node-agent".into(),
+                        exit_code: None,
+                        shutdown_method: "qemu-not-started".into(),
+                    }));
+                }
+                _ = heartbeat.tick() => publish(config, state)?,
+                fetched = &mut fetching => match fetched {
+                    Ok(inherited) => break inherited,
+                    Err(error) if waiting_since.elapsed() < super::tap::PATIENCE => {
+                        state.detail = Some(format!("waiting for qrab-node-agent: {error}"));
+                        publish(config, state)?;
+                        fetching.set(attempt(super::tap::RETRY));
+                    }
+                    Err(error) => {
+                        state.phase = Phase::Failed;
+                        state.detail = Some(error.to_string());
+                        let _ = publish(config, state);
+                        return Err(error);
+                    }
+                },
+            }
+        }
+    };
+    #[cfg(feature = "node-agent")]
+    if super::tap::needed(config) {
+        state.detail = None;
+    }
+    #[cfg(feature = "node-agent")]
+    let mut nics = super::nics::Nics::booted(config, &inherited.anchors);
     // The startup arguments that changed between releases follow the one
     // that runs.
     let qemu = match super::QemuVersion::of(&config.qemu_binary).await {
@@ -452,6 +508,11 @@ async fn run_qemu(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    #[cfg(feature = "node-agent")]
+    let spawned = inherited
+        .install(&mut command)
+        .and_then(|()| command.spawn().map_err(Error::Io));
+    #[cfg(not(feature = "node-agent"))]
     let spawned = command.spawn().map_err(Error::Io);
     drop(command);
     let mut child = match spawned {
@@ -472,6 +533,7 @@ async fn run_qemu(
     state.qemu_pid = Some(child.spawned_pid());
     state.qemu_start_ticks = start_ticks(child.spawned_pid()).ok();
     publish(config, state)?;
+    #[cfg(not(feature = "node-agent"))]
     let mut shutdown = Box::pin(shutdown);
     let options = ClientOptions::default()
         .with_connect_timeout(Duration::from_millis(200))
@@ -578,6 +640,8 @@ async fn run_qemu(
                     let status=qmp.execute(&QueryStatus::default()).await?;
                     state.phase=Phase::Running;state.ready=status.running;state.run_state=Some(status.status.to_string());
                     if let Some(resize)=state.resize.as_mut() { super::hotplug::reconcile(config,&qmp,resize).await; }
+                    #[cfg(feature = "node-agent")]
+                    super::nics::reconcile(config,&qmp,&mut nics).await;
                     super::disks::reconcile(config,&qmp,&mut disk_growth).await;
                     control.set_qmp_dropped(qmp.dropped_events());
                     publish(config,state)?;

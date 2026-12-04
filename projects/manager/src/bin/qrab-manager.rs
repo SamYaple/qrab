@@ -10,6 +10,13 @@ agent talks to the guest agent through the running manager's control socket
 (control_socket must be enabled). freeze takes optional mountpoints and
 update-trigger optional hook arguments.";
 
+#[cfg(feature = "node-agent")]
+const ANCHOR_USAGE: &str = "qrab-manager anchor
+
+anchor is a NIC anchor Pod's only process: it keeps the Pod running until
+SIGTERM or SIGINT, and qrab-node-agent enters the Pod's network namespace
+through it to build the NIC's tap.";
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match execute().await {
@@ -25,12 +32,21 @@ async fn execute() -> manager::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
+        #[cfg(feature = "node-agent")]
+        println!("\n{ANCHOR_USAGE}");
         return Ok(());
     }
     match args.first().map(String::as_str) {
         Some("agent") => return agent(&args[1..]).await,
         Some("inspect") => return inspect(&args[1..]).await,
         Some("control") => return control(&args[1..]).await,
+        #[cfg(feature = "node-agent")]
+        Some("anchor") if args.len() == 1 => {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+            return Ok(());
+        }
         _ => {}
     }
     if args.len() != 3 || args[1] != "--config" {

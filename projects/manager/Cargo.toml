@@ -9,6 +9,15 @@ publish = false
 [lib]
 name = "manager"
 
+[features]
+# Every feature is on by default.
+default = [
+    "node-agent",
+]
+# Guest NICs on the tap datapath and a KVM descriptor, both from
+# qrab-node-agent (src/pod/tap.rs, src/pod/nics.rs).
+node-agent = ["dep:qrab-node-agent"]
+
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -24,6 +33,12 @@ workspace = true
 
 [dependencies.qapi-protocol]
 workspace = true
+
+# qrab-node-agent's client: tap and vhost-net descriptors for guest NICs,
+# anchor probes, and a /dev/kvm descriptor.
+[dependencies.qrab-node-agent]
+workspace = true
+optional = true
 
 # Wire types for the namespaced qrab guest-agent commands.
 [dependencies.qrab-guest-agent]

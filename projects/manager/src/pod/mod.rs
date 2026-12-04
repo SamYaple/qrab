@@ -16,6 +16,8 @@ mod iscsi;
 mod media;
 mod metrics;
 mod network;
+#[cfg(feature = "node-agent")]
+mod nics;
 mod persistent;
 mod process;
 mod remote;
@@ -28,6 +30,8 @@ pub mod socket;
 mod state;
 mod status_file;
 mod supervisor;
+#[cfg(feature = "node-agent")]
+mod tap;
 mod tpm;
 mod view;
 
@@ -38,6 +42,8 @@ pub use command::QemuVersion;
 pub use config::{
     Accelerator, Config, Disk, DiskFormat, HOTPLUG_BLOCK_MIB, Hotplug, KVM_DEVICE, Tpm, Uefi,
 };
+#[cfg(feature = "node-agent")]
+pub use config::{FIRST_TAP_FD, KVM_FDSET, KvmSource, NIC_LIMIT, Nic, TapFds, parse_guest_mac};
 pub use control::{Action, Control, ControlReceiver, control_channel, control_channel_for};
 pub use events::{
     EVENT_CAPACITY, EVENT_DATA_LIMIT, EVENT_PAGE_LIMIT, EventPage, POWER_EVENT, QemuTime, VmEvent,

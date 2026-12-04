@@ -78,6 +78,169 @@ fn arguments_separate_paths_from_qemu_option_syntax() {
     assert!(args.windows(2).any(|a| a == ["-nic", "none"]));
 }
 
+#[cfg(feature = "node-agent")]
+#[test]
+fn guest_nics_replace_nic_none_with_tap_netdevs() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("kernel");
+    std::fs::write(&kernel, []).unwrap();
+    let mut config = config(dir.path(), PathBuf::from("/bin/true"), kernel);
+    config.cpus = 1;
+    config.nics = serde_json::from_value(serde_json::json!([
+        {"id": "lan", "mac": "02:12:34:56:78:9a"},
+        {"id": "storage", "mac": "06:00:00:00:00:02"}
+    ]))
+    .unwrap();
+    config.validate().unwrap();
+    let args = config.arguments(Path::new("/tmp/private/qmp.sock"));
+    assert!(!args.iter().any(|a| a == "-nic"));
+    let netdevs: Vec<&str> = args
+        .windows(2)
+        .filter(|a| a[0] == "-netdev")
+        .map(|a| a[1].as_str())
+        .collect();
+    assert_eq!(
+        netdevs,
+        [
+            "tap,id=nic-lan,fds=3,vhost=on,vhostfds=4",
+            "tap,id=nic-storage,fds=5,vhost=on,vhostfds=6"
+        ]
+    );
+    assert!(args.windows(2).any(|a| a
+        == [
+            "-device",
+            "virtio-net-pci,id=nic-lan,netdev=nic-lan,mac=02:12:34:56:78:9a,romfile="
+        ]));
+    assert!(args.windows(2).any(|a| a
+        == [
+            "-device",
+            "virtio-net-pci,id=nic-storage,netdev=nic-storage,mac=06:00:00:00:00:02,romfile="
+        ]));
+    config.nics.clear();
+    let args = config.arguments(Path::new("/tmp/private/qmp.sock"));
+    assert!(args.windows(2).any(|a| a == ["-nic", "none"]));
+    assert!(!args.iter().any(|a| a == "-netdev"));
+}
+
+#[cfg(feature = "node-agent")]
+#[test]
+fn tap_nics_take_inherited_multiqueue_fds() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("kernel");
+    std::fs::write(&kernel, []).unwrap();
+    let mut config = config(dir.path(), PathBuf::from("/bin/true"), kernel);
+    let socket = Path::new("/tmp/private/qmp.sock");
+    let lan = serde_json::json!({"id": "lan", "mac": "02:12:34:56:78:9a"});
+    config.nics = serde_json::from_value(serde_json::json!([
+        lan,
+        {"id": "wan", "mac": "02:00:00:00:00:03"},
+    ]))
+    .unwrap();
+    // A NIC is just its id and MAC.
+    assert_eq!(serde_json::to_value(&config.nics[0]).unwrap(), lan);
+    config.cpus = 4;
+    config.validate().unwrap();
+    let multiqueue = config.arguments(socket);
+    let pairs = |flag: &str| -> Vec<String> {
+        multiqueue
+            .windows(2)
+            .filter(|a| a[0] == flag)
+            .map(|a| a[1].clone())
+            .collect()
+    };
+    assert_eq!(
+        pairs("-netdev"),
+        [
+            "tap,id=nic-lan,fds=3:4:5:6,vhost=on,vhostfds=7:8:9:10",
+            "tap,id=nic-wan,fds=11:12:13:14,vhost=on,vhostfds=15:16:17:18"
+        ]
+    );
+    let devices = pairs("-device");
+    assert!(devices.contains(
+        &"virtio-net-pci,id=nic-lan,netdev=nic-lan,mac=02:12:34:56:78:9a,romfile=,mq=on,vectors=10"
+            .to_owned()
+    ));
+    assert!(devices.contains(
+        &"virtio-net-pci,id=nic-wan,netdev=nic-wan,mac=02:00:00:00:00:03,romfile=,mq=on,vectors=10"
+            .to_owned()
+    ));
+    // One vCPU: a single queue and no multiqueue device options.
+    config.cpus = 1;
+    let args = config.arguments(socket);
+    assert!(args.contains(&"tap,id=nic-lan,fds=3,vhost=on,vhostfds=4".to_owned()));
+    assert!(args.contains(
+        &"virtio-net-pci,id=nic-lan,netdev=nic-lan,mac=02:12:34:56:78:9a,romfile=".to_owned()
+    ));
+    // QEMU never gets a user-mode (slirp) netdev or guest forwarding.
+    for args in [multiqueue, args] {
+        assert!(
+            !args.iter().any(|a| a.contains("user")
+                || a.contains("slirp")
+                || a.contains("guestfwd")
+                || a.contains("hostfwd")),
+            "{args:?}"
+        );
+    }
+    // A NIC takes only id, mac and slot; other fields, such as a datapath or
+    // a remote host and port, are refused.
+    for nic in [
+        serde_json::json!({"id": "lan", "mac": "02:12:34:56:78:9a", "datapath": "tap"}),
+        serde_json::json!({"id": "lan", "mac": "02:12:34:56:78:9a", "host": "10.0.3.7", "port": 7700}),
+    ] {
+        assert!(serde_json::from_value::<pod::Nic>(nic).is_err());
+    }
+}
+
+#[cfg(feature = "node-agent")]
+#[test]
+fn guest_nics_need_unique_labels_and_local_unicast_macs() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("kernel");
+    std::fs::write(&kernel, []).unwrap();
+    let base = config(dir.path(), PathBuf::from("/bin/true"), kernel);
+    let nic = |id: &str, mac: &str| pod::Nic {
+        id: id.into(),
+        mac: mac.into(),
+        slot: None,
+    };
+    for (nics, problem) in [
+        (vec![nic("Lan", "02:00:00:00:00:01")], "id"),
+        (vec![nic("lan,x", "02:00:00:00:00:01")], "id"),
+        (
+            vec![
+                nic("lan", "02:00:00:00:00:01"),
+                nic("lan", "02:00:00:00:00:02"),
+            ],
+            "duplicate id",
+        ),
+        (vec![nic("lan", "00:16:3e:00:00:01")], "vendor MAC"),
+        (vec![nic("lan", "03:00:00:00:00:01")], "multicast MAC"),
+        (vec![nic("lan", "02:00:00:00:00")], "short MAC"),
+        (
+            vec![nic("lan", "02:00:00:00:00:01,romfile=x")],
+            "MAC injection",
+        ),
+        (
+            vec![nic("a", "02:00:00:00:00:01"), nic("b", "02:00:00:00:00:01")],
+            "duplicate MAC",
+        ),
+        (
+            (0..=pod::NIC_LIMIT)
+                .map(|i| nic(&format!("n{i}"), &format!("02:00:00:00:00:{i:02x}")))
+                .collect(),
+            "too many",
+        ),
+    ] {
+        let mut config = base.clone();
+        config.nics = nics;
+        assert!(config.validate().is_err(), "{problem} accepted");
+    }
+    assert_eq!(
+        pod::parse_guest_mac("0A:BB:cc:00:00:01"),
+        Some([0x0a, 0xbb, 0xcc, 0, 0, 1])
+    );
+}
+
 #[test]
 fn seed_disk_is_attached_read_only_without_boot_index_only_when_configured() {
     let dir = tempfile::tempdir().unwrap();
@@ -460,6 +623,44 @@ async fn swtpm_startup_failure_timeout_and_shutdown_reap_the_tpm_before_qemu() {
             "TPM process leaked after {mode}"
         );
     }
+}
+
+#[cfg(feature = "node-agent")]
+#[tokio::test]
+async fn a_shutdown_ends_the_wait_for_qrab_node_agent() {
+    let directory = tempfile::tempdir().unwrap();
+    let kernel = directory.path().join("kernel");
+    std::fs::write(&kernel, []).unwrap();
+    // Nothing listens on the agent's socket, so every request is refused.
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "kernel":kernel,"qemu_binary":"/bin/false",
+        "state_dir":directory.path().join("state"),"runtime_dir":directory.path().join("runtime"),
+        "nics":[{"id":"lan","mac":"02:00:00:00:00:01"}],
+        "node_agent_socket":directory.path().join("node-agent.sock")
+    }))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let outcome = pod::run(
+        config.clone(),
+        tokio::time::sleep(Duration::from_millis(300)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.reason, "shutdown-waiting-for-node-agent");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let status = pod::status(&config).unwrap();
+    assert!(status.qemu_pid.is_none());
+    assert!(!status.ready);
+    assert!(
+        status
+            .detail
+            .is_some_and(|d| d.starts_with("waiting for qrab-node-agent")),
+        "the refusal stays visible"
+    );
 }
 
 #[test]

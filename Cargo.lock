@@ -1608,6 +1608,7 @@ version = "0.1.0"
 dependencies = [
  "fatfs",
  "qrab-guest-agent",
+ "qrab-node-agent",
  "qrab-qapi",
  "qrab-qapi-protocol",
  "rustix",
