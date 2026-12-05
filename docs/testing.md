@@ -116,6 +116,9 @@ kind delete cluster --name "$CLUSTER_NAME" --kubeconfig "$SMOKE_KUBECONFIG"
 docker rm -f "$REGISTRY_CONTAINER"
 ```
 
+With Cilium and block CSI storage, the stock CirrOS example covers image
+import and SSH login. [CirrOS guide](cirros.md)
+
 ### Check an existing cluster
 
 Point the shared checks at an existing namespace and a running QRAB
