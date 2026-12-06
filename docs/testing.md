@@ -67,18 +67,19 @@ which also covers the real-QEMU and real guest-agent smoke tests.
 
 ## kind smoke test
 
-Run from a Git checkout with Bash, Docker, kind, kubectl, and curl. The runner
-was tested with kind 0.33.0 and kubectl 1.36.4. The Docker
-daemon must run Linux on amd64. The default run uses one node, stock
-Calico, a software-emulated VM, and kind's local Filesystem storage.
+Run from a Git checkout with Bash, Docker, kind, kubectl, curl, and either
+`sha256sum` or `shasum`. The runner was tested with kind 0.33.0 and kubectl
+1.36.4. The Docker daemon must run Linux on amd64. The default run uses one
+node, stock Calico, a software-emulated VM, and kind's local Filesystem storage.
 
 ```sh
 contrib/tests/kind-smoke.sh
 ```
 
-The command builds the operator and manager from the checkout. To avoid the
-build on a small machine, supply a matching pair from a registry or from
-images you have loaded into Docker.
+The command builds the operator and manager from the checkout using Docker
+Buildx with BuildKit enabled. To skip those builds, supply a matching pair
+from a registry or from images you have loaded into Docker. The optional
+`--guest-nic` test still uses Buildx to build its guest fixture.
 
 ```sh
 contrib/tests/kind-smoke.sh \
@@ -91,10 +92,11 @@ a smaller Calico CPU request in one-node mode. The first from-source run needs
 room for the Docker build cache and time to compile the images. The
 script uses its own cluster, kubeconfig, and loopback registry.
 
-Use `--cni cilium` with Helm installed and `--two-nodes` to place the
-policy probes on different nodes. Both CNIs check a booted UEFI/TPM2 VM, a
-responsive guest agent, and Pod ingress and egress policy. Calico's test
-exercises Kubernetes Pod networking.
+The runner verifies the SHA-256 of the Calico manifest or the Cilium chart
+before creating the cluster. Use `--cni cilium` with Helm installed and
+`--two-nodes` to place the policy probes on different nodes. Both CNIs check
+a booted UEFI/TPM2 VM, a responsive guest agent, and Pod ingress and egress
+policy. Calico's test exercises Kubernetes Pod networking.
 
 On Cilium, `--guest-nic` also checks guest DHCP, guest traffic allowed
 and denied by policy, and address reuse after a VM Pod replacement.

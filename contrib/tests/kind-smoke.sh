@@ -43,8 +43,27 @@ if "$guest_nic" && [[ "$cni" != cilium ]]; then
     echo 'The guest NIC test requires --cni cilium.' >&2
     exit 2
 fi
-for command in docker kind kubectl curl; do command -v "$command" >/dev/null; done
-if [[ "$cni" == cilium ]]; then command -v helm >/dev/null; fi
+require_command() {
+    if ! command -v "$1" >/dev/null; then
+        printf 'kind-smoke.sh requires %s.\n' "$1" >&2
+        exit 1
+    fi
+}
+for command in docker kind kubectl curl; do require_command "$command"; done
+if [[ "$cni" == cilium ]]; then require_command helm; fi
+if [[ -z "$operator_image" ]]; then require_command git; fi
+if command -v sha256sum >/dev/null; then
+    checksum=(sha256sum)
+else
+    require_command shasum
+    checksum=(shasum -a 256)
+fi
+if [[ -z "$operator_image" ]] || "$guest_nic"; then
+    if [[ "${DOCKER_BUILDKIT:-1}" == 0 ]] || ! docker buildx version >/dev/null; then
+        echo 'Image builds require Docker Buildx with BuildKit enabled.' >&2
+        exit 1
+    fi
+fi
 case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
     linux/x86_64|linux/amd64) ;;
     *) echo 'The smoke test requires a Linux amd64 Docker daemon.' >&2; exit 1 ;;
@@ -87,6 +106,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+download_checked() {
+    local url="$1" file="$2" expected="$3"
+    curl -fsSL --retry 2 "$url" -o "$file"
+    printf '%s  %s\n' "$expected" "$file" | "${checksum[@]}" -c -
+}
+
+if [[ "$cni" == cilium ]]; then
+    cni_file="$scratch/cilium-1.20.5.tgz"
+    download_checked https://helm.cilium.io/cilium-1.20.5.tgz "$cni_file" \
+        0c7592eb75179ecf46dd3ec22145916f0164c4401214ea15afb5b230b1d11a21
+else
+    cni_file="$scratch/calico.yaml"
+    download_checked https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml "$cni_file" \
+        3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495
+fi
 
 node_image=kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
 registry_image=docker.io/library/registry@sha256:5b12b22f21522fe69443079df04c0f3f42cb9977857f3c20404386652a6c6d8e
@@ -166,7 +201,7 @@ if ! "$two_nodes"; then
 fi
 
 if [[ "$cni" == cilium ]]; then
-    helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.20.5 \
+    helm upgrade --install cilium "$cni_file" \
         --kubeconfig "$KUBECONFIG" --namespace kube-system \
         --set ipam.mode=multi-pool \
         --set 'ipam.operator.autoCreateCiliumPodIPPools.default.ipv4.cidrs[0]=10.244.0.0/17' \
@@ -176,14 +211,7 @@ if [[ "$cni" == cilium ]]; then
         --set kubeProxyReplacement=false --set operator.replicas=1
     kube -n kube-system rollout status daemonset/cilium --timeout=240s
 else
-    curl -fsSL --retry 2 https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml -o "$scratch/calico.yaml"
-    expected=3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495
-    if command -v sha256sum >/dev/null; then
-        printf '%s  %s\n' "$expected" "$scratch/calico.yaml" | sha256sum -c -
-    else
-        printf '%s  %s\n' "$expected" "$scratch/calico.yaml" | shasum -a 256 -c -
-    fi
-    kube apply --server-side -f "$scratch/calico.yaml"
+    kube apply --server-side -f "$cni_file"
     if ! "$two_nodes"; then
         # Leave room for the VM's full one-vCPU request on a two-CPU host.
         kube -n kube-system set resources daemonset/calico-node -c calico-node --requests=cpu=150m

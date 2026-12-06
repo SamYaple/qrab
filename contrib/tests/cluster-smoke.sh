@@ -82,13 +82,18 @@ for _ in {1..40}; do
     if kube logs "$pod" -c manager > "$scratch/boot.log" &&
        grep -Fq QRAB_UEFI_BOOTED "$scratch/boot.log" &&
        grep -Fq QRAB_TPM2_READY "$scratch/boot.log" &&
-       kube exec "$pod" -c manager -- qrab-manager agent ping --config /etc/qrab/vm.json; then
+       kube exec "$pod" -c manager -- qrab-manager agent ping --config /etc/qrab/vm.json \
+           >"$scratch/agent-ping.log" 2>&1; then
         boot_ok=true
         break
     fi
     sleep 2
 done
-test "$boot_ok" = true
+if ! "$boot_ok"; then
+    echo "Timed out waiting for VM $vm to boot with UEFI, TPM2 and a responsive guest agent." >&2
+    if [[ -s "$scratch/agent-ping.log" ]]; then cat "$scratch/agent-ping.log" >&2; fi
+    exit 1
+fi
 printf 'PASS VM %s booted with UEFI, TPM2 and a responsive guest agent (%s)\n' "$vm" "$actual_revision"
 
 for role in peer client; do
