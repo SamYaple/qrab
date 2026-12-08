@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Own a small, disposable Docker-backed kind cluster and test QRAB with TCG.
+# Own a small, disposable Docker- or Podman-backed kind cluster and test QRAB with TCG.
 set -euo pipefail
 
 usage() {
@@ -12,6 +12,7 @@ Default: one node, Calico, a TCG demo VM and Pod NetworkPolicy checks.
 --guest-nic adds the real guest NIC and policy check on Cilium.
 Supply a matching image pair to skip building the images from this checkout.
 --keep retains the cluster, its kubeconfig and its loopback registry.
+Set QRAB_CONTAINER_RUNTIME to docker or podman; the default prefers docker.
 USAGE
 }
 
@@ -49,7 +50,26 @@ require_command() {
         exit 1
     fi
 }
-for command in docker kind kubectl curl; do require_command "$command"; done
+runtime=${QRAB_CONTAINER_RUNTIME:-}
+if [[ -z "$runtime" ]]; then
+    if command -v docker >/dev/null; then
+        runtime=docker
+    elif command -v podman >/dev/null; then
+        runtime=podman
+    else
+        echo 'kind-smoke.sh requires Docker or Podman.' >&2
+        exit 1
+    fi
+fi
+require_command "$runtime"
+require_command kind
+require_command kubectl
+require_command curl
+case "$("$runtime" --version 2>/dev/null)" in
+    *podman*) provider=podman ;;
+    *Docker*) provider=docker ;;
+    *) echo "Unsupported container runtime: $runtime" >&2; exit 1 ;;
+esac
 if [[ "$cni" == cilium ]]; then require_command helm; fi
 if [[ -z "$operator_image" ]]; then require_command git; fi
 if command -v sha256sum >/dev/null; then
@@ -59,22 +79,30 @@ else
     checksum=(shasum -a 256)
 fi
 if [[ -z "$operator_image" ]] || "$guest_nic"; then
-    if [[ "${DOCKER_BUILDKIT:-1}" == 0 ]] || ! docker buildx version >/dev/null; then
-        echo 'Image builds require Docker Buildx with BuildKit enabled.' >&2
-        exit 1
+    if [[ "$provider" == docker ]]; then
+        if [[ "${DOCKER_BUILDKIT:-1}" == 0 ]] || ! "$runtime" buildx version >/dev/null; then
+            echo 'Image builds require Docker Buildx with BuildKit enabled.' >&2
+            exit 1
+        fi
     fi
 fi
-case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+if [[ "$provider" == podman ]]; then
+    target=$("$runtime" info --format '{{.Host.OS}}/{{.Host.Arch}}')
+else
+    target=$("$runtime" info --format '{{.OSType}}/{{.Architecture}}')
+fi
+case "$target" in
     linux/x86_64|linux/amd64) ;;
-    *) echo 'The smoke test requires a Linux amd64 Docker daemon.' >&2; exit 1 ;;
+    *) echo "The smoke test requires a Linux amd64 container runtime, not $target." >&2; exit 1 ;;
 esac
+export QRAB_CONTAINER_RUNTIME=$runtime
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/qrab-kind-smoke.XXXXXXXX")"
 cluster="qrab-smoke-$(basename "$scratch" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
 context="kind-$cluster"
 export KUBECONFIG="$scratch/kubeconfig"
-export KIND_EXPERIMENTAL_PROVIDER=docker
+export KIND_EXPERIMENTAL_PROVIDER=$provider
 registry=
 started=false
 tags=()
@@ -87,16 +115,16 @@ cleanup() {
         kube get pods -A >&2 || :
         kube get events -A --sort-by=.metadata.creationTimestamp | tail -n 20 >&2 || :
     fi
-    if ((rc != 0)) && [[ -n "$registry" ]]; then docker logs --tail=15 "$registry" >&2 || :; fi
+    if ((rc != 0)) && [[ -n "$registry" ]]; then "$runtime" logs --tail=15 "$registry" >&2 || :; fi
     if "$keep" && [[ -s "$KUBECONFIG" ]]; then
         printf 'Kept %s. Kubeconfig at %s\n' "$cluster" "$KUBECONFIG"
         if [[ -n "$registry" ]]; then printf 'Loopback registry container %s-registry\n' "$cluster"; fi
     else
         if "$started"; then kind delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG" || rc=1; fi
-        if [[ -n "$registry" ]]; then docker rm -f "$registry" >/dev/null || rc=1; fi
+        if [[ -n "$registry" ]]; then "$runtime" rm -f "$registry" >/dev/null || rc=1; fi
         for tag in "${tags[@]}"; do
-            if docker image inspect "$tag" >/dev/null 2>&1; then
-                docker image rm "$tag" >/dev/null || rc=1
+            if "$runtime" image inspect "$tag" >/dev/null 2>&1; then
+                "$runtime" image rm "$tag" >/dev/null || rc=1
             fi
         done
         find "$scratch" -xdev -depth -delete
@@ -135,7 +163,7 @@ if [[ -z "$operator_image" ]]; then
     for component in operator manager; do
         tag="$cluster-$component:smoke"
         tags+=("$tag")
-        docker build --build-arg "QRAB_REVISION=$build_revision" \
+        "$runtime" build --build-arg "QRAB_REVISION=$build_revision" \
             --build-arg QRAB_SOURCE_URL=https://github.com/qrab-dev/qrab \
             --label "org.opencontainers.image.revision=$build_revision" \
             -t "$tag" -f "$repo/contrib/images/Containerfile.$component" "$repo"
@@ -175,8 +203,8 @@ fi
 started=true
 kind create cluster --name "$cluster" --config "$scratch/kind.yaml" --image "$node_image" --kubeconfig "$KUBECONFIG"
 test "$(kube config current-context)" = "$context"
-registry="$(docker run -d --name "$cluster-registry" --network kind --publish 127.0.0.1::5000 "$registry_image")"
-address="$(docker port "$registry" 5000/tcp)"
+registry="$("$runtime" run -d --name "$cluster-registry" --network kind --publish 127.0.0.1::5000 "$registry_image")"
+address="$("$runtime" port "$registry" 5000/tcp)"
 [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
 registry_ready=false
 for _ in {1..20}; do
@@ -192,9 +220,9 @@ if ! "$registry_ready"; then
 fi
 for node in $(kind get nodes --name "$cluster"); do
     hosts_dir="/etc/containerd/certs.d/$address"
-    docker exec "$node" mkdir -p "$hosts_dir"
+    "$runtime" exec "$node" mkdir -p "$hosts_dir"
     printf '[host."http://%s-registry:5000"]\n' "$cluster" |
-        docker exec -i "$node" tee "$hosts_dir/hosts.toml" >/dev/null
+        "$runtime" exec -i "$node" tee "$hosts_dir/hosts.toml" >/dev/null
 done
 if ! "$two_nodes"; then
     kube -n kube-system scale deployment/coredns --replicas=1
@@ -223,12 +251,22 @@ for node in $(kind get nodes --name "$cluster"); do
 done
 
 stage_image() {
-    local component="$1" supplied="$2" tag="$address/qrab/$1:smoke" digest
-    if ! docker image inspect "$supplied" >/dev/null 2>&1; then docker pull "$supplied" >&2 || return; fi
-    docker tag "$supplied" "$tag" || return
-    docker push "$tag" >&2 || return
-    digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
-        awk -v prefix="$address/qrab/$component@" 'index($0, prefix)==1 {print}')" || return
+    local component="$1" supplied="$2" tag="$address/qrab/$1:smoke" digest digestfile
+    if ! "$runtime" image inspect "$supplied" >/dev/null 2>&1; then
+        "$runtime" pull "$supplied" >&2 || return
+    fi
+    "$runtime" tag "$supplied" "$tag" || return
+    if [[ "$provider" == podman ]]; then
+        # The loopback registry is plain HTTP, and Podman's RepoDigests can be
+        # stale after a push, so take the pushed digest from the digest file.
+        digestfile="$scratch/$component.digest"
+        "$runtime" push --tls-verify=false --digestfile "$digestfile" "$tag" >&2 || return
+        digest="$address/qrab/$component@$(<"$digestfile")"
+    else
+        "$runtime" push "$tag" >&2 || return
+        digest="$("$runtime" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
+            awk -v prefix="$address/qrab/$component@" 'index($0, prefix)==1 {print}')" || return
+    fi
     [[ "${digest#*@}" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
     printf '%s\n' "$digest"
 }

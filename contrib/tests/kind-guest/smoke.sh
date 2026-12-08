@@ -8,13 +8,14 @@ worker=${4:?}
 control=${5:?}
 operator=${6:?}
 probe_image=${7:?}
+runtime=${QRAB_CONTAINER_RUNTIME:-docker}
 repo="$(cd "$(dirname "$0")/../../.." && pwd)"
 kube() { kubectl --kubeconfig "$scratch/kubeconfig" --context "$context" "$@"; }
 qrab() { kube --namespace qrab "$@"; }
 test "$(kube config current-context)" = "$context"
 test "$context" = "kind-$cluster"
-if ! docker exec "$worker" test -c /dev/vhost-net; then
-    echo 'The Cilium guest test needs /dev/vhost-net. Load vhost_net on the Docker host before creating kind.' >&2
+if ! "$runtime" exec "$worker" test -c /dev/vhost-net; then
+    echo 'The Cilium guest test needs /dev/vhost-net. Load vhost_net on the container host before creating kind.' >&2
     exit 1
 fi
 
@@ -58,16 +59,16 @@ peer_ip="$(qrab get pod guest-probe-peer -o jsonpath='{.status.podIP}')"
 test "$(qrab exec guest-probe-peer -- wget -q -T 4 -O - http://127.0.0.1:8080/)" = qrab-peer-ok
 
 fixture="$cluster-guest:smoke"
-docker build --build-arg "SMOKE_PEER_IP=$peer_ip" -t "$fixture" \
+"$runtime" build --build-arg "SMOKE_PEER_IP=$peer_ip" -t "$fixture" \
     -f "$repo/contrib/tests/kind-guest/Containerfile" "$repo"
-extract="$(docker create "$fixture" true)"
-trap 'docker rm -f "$extract" >/dev/null' EXIT
-docker cp "$extract:/out/boot.img" "$scratch/guest-boot.img"
-docker rm "$extract" >/dev/null
+extract="$("$runtime" create "$fixture" true)"
+trap '"$runtime" rm -f "$extract" >/dev/null' EXIT
+"$runtime" cp "$extract:/out/boot.img" "$scratch/guest-boot.img"
+"$runtime" rm "$extract" >/dev/null
 trap - EXIT
-docker exec "$worker" mkdir -p /var/local/qrab-kind-media
-docker cp "$scratch/guest-boot.img" "$worker:/var/local/qrab-kind-media/guest-boot.img"
-docker exec "$worker" chmod 0444 /var/local/qrab-kind-media/guest-boot.img
+"$runtime" exec "$worker" mkdir -p /var/local/qrab-kind-media
+"$runtime" cp "$scratch/guest-boot.img" "$worker:/var/local/qrab-kind-media/guest-boot.img"
+"$runtime" exec "$worker" chmod 0444 /var/local/qrab-kind-media/guest-boot.img
 
 kube create namespace qrab-node
 kube label namespace qrab-node pod-security.kubernetes.io/enforce=privileged
